@@ -572,9 +572,14 @@ def create_workflow_actions_for_assignments(assignments, doc, priority="Medium")
 def _push_inbox_notifications(assignments, doc):
     """
     Push a Frappe Notification Log so approvers see the count badge in the bell.
-    Role-based: notify all users in the role (capped at 50 to avoid spam).
-    User-based: notify directly.
+    Role-based: notify the enabled users in the role WHO MAY OPEN THE DOCUMENT (their User
+    Permissions and the doctype's rules apply), capped at 50 to avoid spam. A role is site-wide,
+    so notifying every holder told one company's approvers about another company's documents.
+    User-based: notify directly -- a named approver is a deliberate choice, the same as in the
+    inbox.
     """
+    from ...api.notification_scope import role_recipients
+
     doctype = doc.get("doctype")
     docname = doc.get("name")
     subject = _("Approval pending: {0} {1}").format(doctype, docname)
@@ -586,15 +591,11 @@ def _push_inbox_notifications(assignments, doc):
             target = assigned_to or approver
             if target and target not in notified and frappe.db.exists("User", target):
                 notified.add(target)
-        elif approver_type == "Role":
-            users = frappe.db.get_all(
-                "Has Role",
-                filters={"role": approver, "parenttype": "User"},
-                pluck="parent",
-                limit=50,
+    for approver_type, approver, assigned_to, _fs in assignments:
+        if approver_type == "Role" and not assigned_to:
+            notified |= role_recipients(
+                approver, doc, exclude=("Administrator", "Guest", from_user)
             )
-            for u in users:
-                notified.add(u)
 
     for user in notified:
         if user in ("Administrator", "Guest", from_user):

@@ -190,6 +190,43 @@ def _only_pending_docs(actions: list) -> list:
     return kept
 
 
+def _documents_user_can_open(pairs) -> set:
+    """The (doctype, name) pairs, out of those given, that the current user may open.
+
+    `frappe.get_list`, never `get_all`: the list query applies the doctype's role permissions, the
+    user's User Permissions (Company, Branch, Warehouse ...) and the doctype's own
+    permission_query_conditions, which is how a restricted user is held to their companies. Done
+    as one query per doctype, not one document load per row.
+
+    A doctype the user has no read on at all contributes nothing: they cannot open any of it, so
+    none of its rows could be acted on. Any OTHER failure keeps the rows, as `_only_pending_docs`
+    does -- a hiccup must never hide a genuinely pending approval.
+    """
+    by_doctype: dict = {}
+    for doctype, docname in pairs:
+        if doctype and docname:
+            by_doctype.setdefault(doctype, set()).add(docname)
+
+    openable: set = set()
+    for doctype, docnames in by_doctype.items():
+        names = list(docnames)
+        try:
+            for start in range(0, len(names), 500):
+                for name in frappe.get_list(
+                    doctype,
+                    filters={"name": ["in", names[start:start + 500]]},
+                    pluck="name",
+                    limit_page_length=0,
+                ):
+                    openable.add((doctype, name))
+        except frappe.PermissionError:
+            frappe.clear_last_message()
+        except Exception:
+            frappe.clear_last_message()
+            openable |= {(doctype, n) for n in names}
+    return openable
+
+
 # ─── Main API ─────────────────────────────────────────────────────────────────
 
 def _ladder_leave_items(user: str) -> list:
@@ -369,6 +406,8 @@ def _pm_pending_approvals() -> dict:
     # ── Step 3: filter to actions I can act on ─────────────────────────────────
     my_actions = []
     is_admin = user == "Administrator"
+    # actions that reached me ONLY because I hold a role they were offered to (see Step 3b)
+    by_role_only: set = set()
     for act in actions:
         role_id = ""
         is_mine = False
@@ -419,6 +458,7 @@ def _pm_pending_approvals() -> dict:
                 if p.approver_type == "Role" and p.approver in user_roles:
                     is_mine = True
                     role_id = p.approver
+                    by_role_only.add(act.name)
                     break
                 if p.approver_type == "User" and p.approver == user:
                     is_mine = True
@@ -431,6 +471,27 @@ def _pm_pending_approvals() -> dict:
         if is_mine:
             act["role_id"] = role_id
             my_actions.append(act)
+
+    # ── Step 3b: a role is not an entitlement to every company's documents ─────
+    # A role is site-wide; a document is not. The same Customer Approver / Sales Manager /
+    # Accounts role is held by people of every company on the site, and the workflow behind it
+    # is common to all of them, so matching on the role alone put an Oman customer in a Bahrain
+    # approver's inbox (and Bahrain vouchers in an Oman counter-sale user's), with buttons that
+    # could only fail: applying the action opens the document first, and that read is refused for
+    # a user whose User Permissions (Company, Branch, ...) or the doctype's own permission rules
+    # keep them off it. Hold the role-routed rows to documents the user may actually open.
+    #
+    # Only the rows that arrived through a role. One pinned to this very user (the approver
+    # matrix, a reassignment, an ad-hoc forward, a forward they made) was a deliberate choice of
+    # a named person, and quietly dropping it would leave a document waiting on nobody.
+    if by_role_only and not is_admin:
+        openable = _documents_user_can_open(
+            (a.reference_doctype, a.reference_name) for a in my_actions if a.name in by_role_only
+        )
+        my_actions = [
+            a for a in my_actions
+            if a.name not in by_role_only or (a.reference_doctype, a.reference_name) in openable
+        ]
 
     if not my_actions:
         return {"groups": [], "total": 0}
