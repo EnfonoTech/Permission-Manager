@@ -32,8 +32,10 @@ class FakeDoc(Document):
 
 
 def permission(openable, raising=()):
-    def has_permission(doctype, ptype="read", doc=None, user=None, raise_exception=True, **kwargs):
-        assert raise_exception is False, "a notification check must never raise or log a message"
+    # frappe.has_permission's real signature (v15): an unknown keyword is a TypeError there, which
+    # the code under test would swallow and answer "nobody", so the mock must not accept more
+    def has_permission(doctype, ptype="read", doc=None, user=None, throw=False):
+        assert throw is False, "a notification check must never raise or log a message"
         if user in raising:
             raise RuntimeError("permission hook failed")
         return user in openable

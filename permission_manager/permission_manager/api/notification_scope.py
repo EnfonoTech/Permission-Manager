@@ -42,7 +42,7 @@ def users_who_may_open(doc, users) -> set:
     allowed = set()
     for user in users:
         try:
-            if frappe.has_permission(doctype, "read", doc=ref, user=user, raise_exception=False):
+            if frappe.has_permission(doctype, "read", doc=ref, user=user):
                 allowed.add(user)
         except Exception:
             continue
