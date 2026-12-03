@@ -11,8 +11,9 @@ Two pieces:
 
 Routing summary:
   * Purchase Invoice — by account group (service), currency (local/import), or Asset item.
-  * Purchase Order   — PO Approver (Branch Head where the site has no such role), or the
-                       Asset chain for fixed-asset POs.
+  * Purchase Order   — the Asset chain for fixed-asset POs; else, like the invoice, the chain of
+                       the group a SERVICE line's expense account carries; else PO Approver
+                       (Branch Head where the site has no such role).
   * Journal Entry    — by Journal Entry Template.
   * Payment Entry    — by supplier-payment category (advance vs PI payment).
 """
@@ -106,16 +107,69 @@ def stamp_purchase_invoice(doc, method=None):
 	doc.set(FIELD, group)
 
 
+# A Purchase Order is routed when it is sent; once it waits in a chain, the group it went with stays.
+# Stamped again at a later save (an approver's edit, an account tagged meanwhile), it could move to a
+# group whose stage is not the state it waits in, and no transition would lead it out.
+_PO_OPEN_STATES = ("", "Draft", "Rejected")
+
+
+def _is_service_line(item) -> bool:
+	"""A line for a non-stock item that is not a fixed asset: the kind of line a Purchase Invoice
+	routes by its expense account. A stock line is left out, because on an order its expense
+	account is only a default (Cost of Goods Sold), not where the purchase will be booked."""
+	if item.get("is_fixed_asset") or not item.get("item_code"):
+		return False
+	row = frappe.get_cached_value("Item", item.get("item_code"), ["is_stock_item"], as_dict=True)
+	return bool(row) and not cint(row.get("is_stock_item"))
+
+
+def _line_expense_account(item, company) -> str:
+	"""The line's expense account, or the one the item defaults to when the line has none (a line
+	added by an import or a mapping may come without it)."""
+	if item.get("expense_account"):
+		return item.get("expense_account")
+	from erpnext.setup.doctype.item_group.item_group import get_item_group_defaults
+	from erpnext.stock.doctype.item.item import get_item_defaults
+
+	code = item.get("item_code")
+	return cstr(
+		(get_item_defaults(code, company) or {}).get("expense_account")
+		or (get_item_group_defaults(code, company) or {}).get("expense_account")
+		or (company and frappe.get_cached_value("Company", company, "default_expense_account"))
+	)
+
+
 def stamp_purchase_order(doc, method=None):
-	"""before_save(Purchase Order): tag fixed-asset POs with the 'Asset' group so they
-	route Dept Head → GM → Accountant. All other POs stay on the normal flow (PO Approver)."""
+	"""before_save(Purchase Order): set custom_approval_group, the way a Purchase Invoice is stamped.
+	Fixed-asset lines route via the 'Asset' chain (takes priority); otherwise the first SERVICE line
+	whose expense account (or an ancestor) carries a group with a chain. Empty = the normal flow
+	(PO Approver). The group is decided while the order is a draft (or rejected) and kept after."""
 	if not frappe.db.has_column("Purchase Order", FIELD):
 		return
+	before = doc.get_doc_before_save() if hasattr(doc, "get_doc_before_save") else None
+	if before and cstr(before.get("workflow_state")) not in _PO_OPEN_STATES:
+		return
+	items = doc.get("items") or []
 	group = ""
-	for item in (doc.get("items") or []):
+	for item in items:
 		if item.get("is_fixed_asset") and _has_asset_group():
 			group = ASSET_GROUP
 			break
+	if not group and frappe.db.has_column("Account", FIELD):
+		routable = None
+		for item in items:
+			if not _is_service_line(item):
+				continue
+			acc = _line_expense_account(item, doc.get("company"))
+			g = account_group(acc) if acc else ""
+			if not g:
+				continue
+			# a tag naming a group with no chain would strand the order: it keeps the normal flow
+			if routable is None:
+				routable = set(_load_groups())
+			if g in routable:
+				group = g
+				break
 	doc.set(FIELD, group)
 
 
@@ -471,35 +525,114 @@ def po_approver_role() -> str:
 	return PO_APPROVER_FALLBACK
 
 
+PO_WORKFLOW = "Purchase Order Approval"
+# A route at Pending that does not look at the group is the normal one: it must not be open to an
+# order that waits for its group's chain, or the normal approver could approve around the department.
+PO_NO_GROUP = "not doc.custom_approval_group"
+
+
+def _po_group_parts(groups):
+	"""(states, transitions) of the group chains on the Purchase Order: every group, as on the
+	invoice, stage 1 at Pending, then Pending Accounts, Pending L3 ..."""
+	if not groups:
+		return [], []
+	maxl = _max_level(groups)
+	tx = _group_stage_transitions(
+		groups, lambda g, c: "doc.custom_approval_group == %r" % g,
+		"Pending", ["Pending Accounts"] + ["Pending L%d" % k for k in range(3, maxl + 1)])
+	states = [_st("Pending Accounts", "0", "Accountant")]
+	for k in range(3, maxl + 1):
+		states.append(_st("Pending L%d" % k, "0", "Accountant"))
+	return states, tx
+
+
 def _build_po(groups):
 	"""Purchase Order: normal POs → PO Approver (Branch Head on a site without that role).
 	Send requires a Quotation attachment UNLESS 'Verbal' is ticked (mandatory Verbal
-	Comment stands in). Fixed-asset POs (custom_approval_group == 'Asset') route through
-	the Asset chain instead."""
+	Comment stands in). A PO stamped with a group (Asset, or the group of a service line's
+	expense account) routes through that group's chain instead."""
 	VERBAL = "doc.custom_verbal"
 	NOTVERBAL = "not doc.custom_verbal"
-	NOASSET = "not doc.custom_approval_group"
 	approver = po_approver_role()
 	tx = [
 		_t("Draft", "Send for Approval", "Pending", "Purchase User", cond=VERBAL, self_appr=1),
 		_t("Draft", "Send for Approval", "Pending", "Purchase User", cond=NOTVERBAL, self_appr=1, attach=1),
-		_t("Pending", "Approve", "Approved", approver, cond=NOASSET),
-		_t("Pending", "Reject", "Rejected", approver, cond=NOASSET, rfc=1, comment=1),
+		_t("Pending", "Approve", "Approved", approver, cond=PO_NO_GROUP),
+		_t("Pending", "Reject", "Rejected", approver, cond=PO_NO_GROUP, rfc=1, comment=1),
 		_t("Rejected", "Send for Approval", "Pending", "Purchase User", cond=VERBAL, self_appr=1),
 		_t("Rejected", "Send for Approval", "Pending", "Purchase User", cond=NOTVERBAL, self_appr=1, attach=1),
 	]
-	asset = {k: v for k, v in (groups or {}).items() if k == ASSET_GROUP}
 	states = [_st("Draft", "0", "Purchase User"), _st("Pending", "0", approver),
 	          _st("Approved", "1", "Purchase Manager"), _st("Rejected", "0", "Purchase User")]
-	if asset:
-		maxl = _max_level(asset)
-		tx += _group_stage_transitions(
-			asset, lambda g, c: "doc.custom_approval_group == %r" % g,
-			"Pending", ["Pending Accounts"] + ["Pending L%d" % k for k in range(3, maxl + 1)])
-		states.append(_st("Pending Accounts", "0", "Accountant"))
-		for k in range(3, maxl + 1):
-			states.append(_st("Pending L%d" % k, "0", "Accountant"))
-	_build("Purchase Order", "Purchase Order Approval", states, tx)
+	group_states, group_tx = _po_group_parts(groups)
+	_build("Purchase Order", PO_WORKFLOW, states + group_states, tx + group_tx)
+	# routes a site added by hand were carried over as they were
+	guard_po_plain_routes()
+
+
+def po_guarded_condition(condition):
+	"""`condition` closed to an order that carries a group. A condition that already decides on the
+	group is left as it is, so this is idempotent."""
+	c = cstr(condition).strip()
+	if FIELD in c:
+		return condition
+	return PO_NO_GROUP if not c else "(%s) and (%s)" % (PO_NO_GROUP, c)
+
+
+def guard_po_plain_routes() -> int:
+	"""Close every route at Pending that ignores the group (Steel Force has hand-added currency and
+	finance hand-over routes there) to orders that carry one. Child rows are updated in place: the
+	parent is never saved (a save could re-run another app's rebuild of its own steps)."""
+	wf = _common_workflow("Purchase Order", PO_WORKFLOW)
+	if not wf:
+		return 0
+	changed = 0
+	for t in frappe.get_all("PM Workflow Transition",
+	                        filters={"parent": wf, "parenttype": "PM Workflow", "state": "Pending"},
+	                        fields=["name", "condition"]):
+		new = po_guarded_condition(t.condition)
+		if new != t.condition:
+			frappe.db.set_value("PM Workflow Transition", t.name, "condition", new, update_modified=False)
+			changed += 1
+	if changed:
+		frappe.clear_document_cache("PM Workflow", wf)
+	return changed
+
+
+def add_po_group_routes() -> int:
+	"""Give the live Purchase Order workflow the group chains, in place, without a rebuild: missing
+	states and transitions are inserted as rows, nothing is deleted. A rebuild would regenerate the
+	whole workflow, and on a site where another app edited generated rows (sf_trading's finance
+	hand-over) that would undo its edits."""
+	wf = _common_workflow("Purchase Order", PO_WORKFLOW)
+	groups = _load_groups()
+	if not wf or not groups:
+		return 0
+	_ensure_masters(_max_level(groups))
+	want_states, want_tx = _po_group_parts(groups)
+	filters = {"parent": wf, "parenttype": "PM Workflow"}
+	have_states = set(frappe.get_all("PM Workflow Document State", filters=filters, pluck="state"))
+	have_tx = {_signature(t) for t in frappe.get_all("PM Workflow Transition", filters=filters,
+	                                                 fields=list(_ROW_KEY))}
+	added = 0
+	for child, parentfield, rows, present, key in (
+			("PM Workflow Document State", "states", want_states, have_states, lambda r: r["state"]),
+			("PM Workflow Transition", "transitions", want_tx, have_tx, _signature)):
+		last = frappe.get_all(child, filters=filters, fields=["idx"], order_by="idx desc", limit=1)
+		idx = cint(last[0].idx) if last else 0
+		for row in rows:
+			if key(row) in present:
+				continue
+			idx += 1
+			doc = frappe.new_doc(child)
+			doc.update(row)
+			doc.update({"parent": wf, "parenttype": "PM Workflow", "parentfield": parentfield, "idx": idx})
+			doc.db_insert()
+			present.add(key(row))
+			added += 1
+	if added:
+		frappe.clear_document_cache("PM Workflow", wf)
+	return added
 
 
 def _build_payment_entry():
@@ -539,8 +672,8 @@ _WORKFLOW_NAMES = {
 }
 
 
-def _grant_perms():
-	"""Give every role used in the two workflows the DocType perms it needs, so
+def _grant_perms(doctypes=("Purchase Order", "Purchase Invoice", "Journal Entry", "Payment Entry")):
+	"""Give every role used in the workflows of `doctypes` the DocType perms it needs, so
 	apply_workflow (which saves/submits AS the acting user) doesn't hit PermissionError."""
 	from frappe.permissions import add_permission, update_permission_property
 
@@ -551,7 +684,7 @@ def _grant_perms():
 					return True
 		return False
 
-	for dt in ("Purchase Order", "Purchase Invoice", "Journal Entry", "Payment Entry"):
+	for dt in doctypes:
 		wf = _common_workflow(dt, _WORKFLOW_NAMES.get(dt))
 		if not wf:
 			continue

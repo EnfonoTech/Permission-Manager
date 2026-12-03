@@ -129,7 +129,7 @@ doc_events = {
     "Purchase Invoice": {
         "before_save":   "permission_manager.permission_manager.api.approval_group.stamp_purchase_invoice",
     },
-    # Tag fixed-asset POs with the Asset group so they route Dept Head → GM → Accountant.
+    # Stamp the PO approval group (Asset, or a service line's expense-account group) like the PI.
     "Purchase Order": {
         "before_save":   "permission_manager.permission_manager.api.approval_group.stamp_purchase_order",
         # validate, not before_submit: the requirement is that the order cannot be SAVED
