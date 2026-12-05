@@ -4,9 +4,13 @@ var _dash_data          = null;
 var _active_wh          = null;   // top-level warehouse chip filter
 var _fulfill_wh_filter  = null;   // To Fulfil → destination warehouse
 var _fulfill_pri_filter = null;   // To Fulfil → custom_priority
-var _refresh_timer      = null;   // periodic auto-refresh handle
+var _loading            = false;  // a dashboard call is in flight
+var _loaded_at          = null;   // time the shown data was fetched
+var _stale_since        = null;   // time of the first approval event after that
 
-var _AUTO_REFRESH_MS    = 60000;  // refresh every 60 s while the page is visible
+// No auto-refresh, by request: the dashboard data call is heavy, and reloading it on a timer
+// and on every approval event kept the page stuck on "Loading…". The page loads once when
+// opened; staff click Refresh. Approval events only flag the data as out of date (banner).
 
 frappe.pages["pm-warehouse-dashboard"].on_page_load = function (wrapper) {
     var page = frappe.ui.make_app_page({
@@ -17,25 +21,21 @@ frappe.pages["pm-warehouse-dashboard"].on_page_load = function (wrapper) {
 
     _inject_css();
 
-    page.add_inner_button(__("Refresh"), function () {
-        _active_wh = _fulfill_wh_filter = _fulfill_pri_filter = null;
-        _load(page);
-    });
+    page.add_inner_button(__("Refresh"), function () { _refresh(page); });
     page.add_inner_button(__("New Material Request"), function () {
         frappe.new_doc("Material Request", { material_request_type: "Material Transfer" });
     });
 
-    // Refresh dashboard when a new approval event arrives (realtime or cross-tab)
+    // A new approval event (realtime or cross-tab) only marks the data stale.
     try {
         var bc = new BroadcastChannel("pm_approval_notifications");
-        bc.onmessage = function () { _load(page); };
+        bc.onmessage = function () { _mark_stale(page); };
     } catch (_) {}
 
-    // Also listen directly so the dashboard refreshes even without BroadcastChannel
     (function _hook_realtime(attempt) {
         try {
             if (frappe.realtime && frappe.realtime.socket) {
-                frappe.realtime.on("pm_new_approval_action", function () { _load(page); });
+                frappe.realtime.on("pm_new_approval_action", function () { _mark_stale(page); });
                 return;
             }
         } catch (_) {}
@@ -47,25 +47,26 @@ frappe.pages["pm-warehouse-dashboard"].on_page_load = function (wrapper) {
     _load(page);
 };
 
-frappe.pages["pm-warehouse-dashboard"].on_page_show = function (wrapper) {
-    var page = wrapper._wh_page;
-    if (!page) return;
+function _refresh(page) {
+    if (_loading) return;   // one call at a time: repeated clicks must not pile up
+    _active_wh = _fulfill_wh_filter = _fulfill_pri_filter = null;
     _load(page);
-    // Start periodic refresh while the page is visible
-    if (!_refresh_timer) {
-        _refresh_timer = setInterval(function () {
-            if (document.visibilityState !== "hidden") _load(page);
-        }, _AUTO_REFRESH_MS);
-    }
-};
+}
 
-frappe.pages["pm-warehouse-dashboard"].on_page_hide = function () {
-    if (_refresh_timer) { clearInterval(_refresh_timer); _refresh_timer = null; }
-};
+function _mark_stale(page) {
+    if (!_stale_since) _stale_since = frappe.datetime.now_time();
+    _paint_refresh_banner(page);
+}
 
 // ── Events (delegated — survive re-renders) ────────────────────────────────────
 
 function _setup_events(page) {
+    // Refresh button inside the banner
+    page.main.on("click", ".wh-rb-btn", function (e) {
+        e.preventDefault();
+        _refresh(page);
+    });
+
     // Top-level warehouse chip
     page.main.on("click", ".wh-chip[data-wh]", function () {
         var wh = $(this).data("wh") || null;
@@ -170,16 +171,47 @@ function _setup_events(page) {
 // ── Load ───────────────────────────────────────────────────────────────────────
 
 function _load(page) {
+    if (_loading) return;
+    _loading = true;
     page.main.html(_skeleton_html());
     frappe.call({
         method: "permission_manager.permission_manager.api.warehouse_dashboard.get_warehouse_dashboard_data",
         callback: function (r) {
-            if (r.message) { _dash_data = r.message; _draw(page); }
+            _loading = false;
+            if (r.message) {
+                _dash_data   = r.message;
+                _loaded_at   = frappe.datetime.now_time();
+                _stale_since = null;
+                _draw(page);
+            } else {
+                page.main.html('<div class="wh-dash"><p class="wh-error">' + __("No data returned. Click Refresh to try again.") + "</p></div>");
+            }
         },
         error: function () {
-            page.main.html('<div class="wh-dash"><p class="wh-error">' + __("Failed to load dashboard.") + "</p></div>");
+            _loading = false;
+            page.main.html('<div class="wh-dash"><p class="wh-error">' + __("Failed to load dashboard. Click Refresh to try again.") + "</p></div>");
         },
     });
+}
+
+// ── Refresh banner ─────────────────────────────────────────────────────────────
+
+function _refresh_banner_html() {
+    var e = frappe.utils.escape_html;
+    var stale = !!_stale_since;
+    var text = stale
+        ? __("New approval activity at {0}. Click Refresh to see it.", [e(_stale_since)])
+        : __("Updated at {0}. This page does not refresh by itself. Click Refresh to see the latest.", [e(_loaded_at || "")]);
+    return '<div class="wh-refresh-banner' + (stale ? " wh-rb-stale" : "") + '">'
+        + '<span class="wh-rb-text">' + text + "</span>"
+        + '<button class="wh-rb-btn">' + __("Refresh") + "</button>"
+        + "</div>";
+}
+
+function _paint_refresh_banner(page) {
+    // Swap only the banner: a full redraw would reset scroll and open previews.
+    var $b = page.main.find(".wh-refresh-banner");
+    if ($b.length) $b.replaceWith(_refresh_banner_html());
 }
 
 // ── Draw ───────────────────────────────────────────────────────────────────────
@@ -224,6 +256,8 @@ function _draw(page) {
     html += '<div class="wh-header-right"><span class="wh-date">'
         + frappe.datetime.str_to_user(frappe.datetime.get_today()) + "</span></div>";
     html += "</div>";
+
+    html += _refresh_banner_html();
 
     // ── Duplicate transfers (Administrator only) ──────────────────────
     // Sits above the KPIs on purpose: it explains a Pending Approvals count of zero, so it has
@@ -597,6 +631,19 @@ function _inject_css() {
 .wh-clear-filter { color: var(--primary); cursor: pointer; text-decoration: underline; }
 .wh-date { font-size: 11px; color: var(--text-muted); background: var(--control-bg);
     padding: 4px 10px; border-radius: 20px; white-space: nowrap; }
+
+/* ── Manual refresh banner ────────────── */
+.wh-refresh-banner { display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    padding: 8px 12px; margin-bottom: 16px; font-size: 12px;
+    border: 1px solid var(--border-color); border-left: 3px solid #2563eb;
+    border-radius: 8px; background: var(--card-bg); color: var(--text-muted); }
+.wh-rb-text { flex: 1 1 auto; }
+.wh-rb-btn { font-size: 11px; font-weight: 700; padding: 3px 12px; border-radius: 6px;
+    border: 1px solid var(--primary); background: transparent; color: var(--primary);
+    cursor: pointer; line-height: 1.7; }
+.wh-rb-btn:hover { background: var(--primary); color: #fff; }
+.wh-rb-stale { border-left-color: #BA7517; background: #fffbeb; color: #854F0B; font-weight: 600; }
+.wh-rb-stale .wh-rb-btn { background: #BA7517; border-color: #BA7517; color: #fff; }
 
 /* ── Duplicate transfer banner (admin) ── */
 .wh-dup-banner { border: 1px solid var(--border-color); border-left: 3px solid #BA7517;
