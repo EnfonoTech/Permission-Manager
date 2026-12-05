@@ -1,5 +1,11 @@
 frappe.ui.form.on("PM Workflow", {
     refresh(frm) {
+        if (!frm.is_new()) {
+            frm.add_custom_button(__("Visual Builder"), () => {
+                frappe.set_route("pm-workflow-builder", frm.doc.name);
+            });
+        }
+
         frm.add_custom_button(__("View Diagram"), () => {
             if (!frm.doc.name || frm.doc.__islocal) {
                 frappe.msgprint(__("Save the workflow before viewing the diagram."));

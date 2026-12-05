@@ -22,6 +22,14 @@
   "send_email",
   "section_break_9",
   "message",
+  "automation_section",
+  "notify_on_enter",
+  "notify_recipients",
+  "notify_creator",
+  "column_break_sla",
+  "sla_reminder_days",
+  "sla_escalate_days",
+  "sla_escalate_to",
   "workflow_builder_id"
  ],
  "fields": [
@@ -129,6 +137,57 @@
    "width": "160px"
   },
   {
+   "collapsible": 1,
+   "fieldname": "automation_section",
+   "fieldtype": "Section Break",
+   "label": "Automation"
+  },
+  {
+   "default": "0",
+   "description": "Email the recipients below whenever a document moves into this state.",
+   "fieldname": "notify_on_enter",
+   "fieldtype": "Check",
+   "label": "Notify When Entered"
+  },
+  {
+   "depends_on": "eval:doc.notify_on_enter",
+   "description": "Users, roles or email addresses, comma separated or one per line.",
+   "fieldname": "notify_recipients",
+   "fieldtype": "Small Text",
+   "label": "Notify"
+  },
+  {
+   "default": "0",
+   "depends_on": "eval:doc.notify_on_enter",
+   "fieldname": "notify_creator",
+   "fieldtype": "Check",
+   "label": "Also Notify the Creator"
+  },
+  {
+   "fieldname": "column_break_sla",
+   "fieldtype": "Column Break"
+  },
+  {
+   "description": "0 = the workflow's Reminder After Days.",
+   "fieldname": "sla_reminder_days",
+   "fieldtype": "Int",
+   "label": "Remind After (Days)",
+   "non_negative": 1
+  },
+  {
+   "description": "0 = the workflow's Escalate After Days.",
+   "fieldname": "sla_escalate_days",
+   "fieldtype": "Int",
+   "label": "Escalate After (Days)",
+   "non_negative": 1
+  },
+  {
+   "description": "Users, roles or email addresses. Blank = the workflow's Escalation Email.",
+   "fieldname": "sla_escalate_to",
+   "fieldtype": "Small Text",
+   "label": "Escalate To"
+  },
+  {
    "fieldname": "workflow_builder_id",
    "fieldtype": "Data",
    "hidden": 1,
@@ -137,7 +196,7 @@
  ],
  "istable": 1,
  "links": [],
- "modified": "2026-02-03 00:37:30.334919",
+ "modified": "2026-12-05 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "Permission Manager",
  "name": "PM Workflow Document State",

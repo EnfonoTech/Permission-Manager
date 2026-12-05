@@ -18,7 +18,11 @@ class PMWorkflow(Document):
         from ...workflow import clear_workflow_doctype_cache
         clear_workflow_doctype_cache()
         self.create_custom_field_for_workflow_state()
-        self.update_default_workflow_status()
+        # The visual builder saves without the back-fill: on a live doctype it stamps every
+        # document whose state is blank (submitted ones become the first submitted state), and
+        # process_workflow_actions stamps such a document anyway the next time it is saved.
+        if not self.flags.get("skip_default_state_stamp"):
+            self.update_default_workflow_status()
 
     def on_trash(self):
         from ...workflow import clear_workflow_doctype_cache

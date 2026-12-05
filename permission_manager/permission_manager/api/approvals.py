@@ -1157,27 +1157,52 @@ def send_approval_reminders():
         filters={"is_active": 1},
         fields=["name", "document_type", "reminder_after_days", "escalate_after_days", "escalation_email"],
     )
-    wf_by_dt = {w.document_type: w for w in workflows}
+    wf_by_dt: dict = {}
+    for w in workflows:
+        wf_by_dt.setdefault(w.document_type, []).append(w)
+
+    from permission_manager.permission_manager.api.workflow_automation import sla_for
 
     for action in open_actions:
-        wf = wf_by_dt.get(action.reference_doctype)
-        if not wf:
+        candidates = wf_by_dt.get(action.reference_doctype)
+        if not candidates:
             continue
+        wf = _sla_workflow(action, candidates)
 
-        remind_days = int(wf.reminder_after_days or 0)
-        escalate_days = int(wf.escalate_after_days or 0)
+        # a state may set its own reminder / escalation; 0 falls back to the workflow's
+        sla = sla_for(wf, action.workflow_state)
+        remind_days = sla["remind_days"]
+        escalate_days = sla["escalate_days"]
         if not remind_days and not escalate_days:
             continue
 
         age_days = int((today - action.creation).total_seconds() / 86400)
 
         if escalate_days and age_days >= escalate_days:
-            _send_sla_email(action, perm_map, wf, age_days, escalated=True)
+            _send_sla_email(action, perm_map, wf, age_days, escalated=True, escalate_to=sla["escalate_to"])
         elif remind_days and age_days >= remind_days:
             _send_sla_email(action, perm_map, wf, age_days, escalated=False)
 
 
-def _send_sla_email(action, perm_map: dict, wf, age_days: int, escalated: bool):
+def _sla_workflow(action, candidates: list):
+    """The workflow an open action belongs to, when its doctype has more than one.
+
+    A doctype can carry several active workflows (per company, project, user...). Reading the
+    last one listed, as this job used to, chased a document by another company's thresholds;
+    get_workflow_name resolves the one the document actually runs under.
+    """
+    if len(candidates) == 1:
+        return candidates[0]
+    try:
+        from permission_manager.permission_manager.workflow import get_workflow_name
+
+        name = get_workflow_name(action.reference_doctype, action.reference_name)
+    except Exception:
+        name = None
+    return next((w for w in candidates if w.name == name), candidates[-1])
+
+
+def _send_sla_email(action, perm_map: dict, wf, age_days: int, escalated: bool, escalate_to=None):
     """Send a reminder or escalation email for a single overdue action."""
     doctype = action.reference_doctype
     docname = action.reference_name
@@ -1200,8 +1225,11 @@ def _send_sla_email(action, perm_map: dict, wf, age_days: int, escalated: bool):
                 if email:
                     recipients.append(email)
 
-    if escalated and wf.escalation_email:
-        recipients.append(wf.escalation_email)
+    if escalated:
+        # the state's own "Escalate To", else the workflow's Escalation Email
+        if escalate_to is None:
+            escalate_to = [wf.escalation_email] if wf.escalation_email else []
+        recipients.extend(escalate_to)
 
     if not recipients:
         return

@@ -149,6 +149,19 @@ def process_workflow_actions(doc, state):
             doc.set(_wf.workflow_state_field, initial_state)
             current_state = initial_state
 
+    # "Notify When Entered" on the state (workflow builder automation). An email to the
+    # people the state names; it must never stop the save that triggered it.
+    try:
+        from ...api.workflow_automation import notify_on_state_enter
+
+        notify_on_state_enter(doc, workflow, current_state)
+    except Exception:
+        frappe.log_error(
+            title="PM Workflow: notify on state enter failed",
+            reference_doctype=doc.get("doctype"),
+            reference_name=doc.get("name"),
+        )
+
     # Close Open AND Forwarded actions from previous states, stamp who triggered the transition.
     _WA = DocType("PM Workflow Action")
     (
