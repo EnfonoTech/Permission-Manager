@@ -1,5 +1,6 @@
 <!-- permission_manager/public/js/pm_workflow_builder/components/SidePanel.vue
-     The right panel: Checks, Simulate, Automation and the raw Rows. -->
+     The right panel: Checks, Simulate, Automation and the raw Rows. Closed by default; the
+     canvas toolbar opens it. -->
 <script setup>
 import { computed, inject } from "vue";
 import ChecksPanel from "./ChecksPanel.vue";
@@ -33,6 +34,8 @@ const tabs = computed(() => [
 				{{ t.label }}
 				<span v-if="t.badge !== ''" class="badge" :class="{ warn: t.id === 'checks' }">{{ t.badge }}</span>
 			</button>
+			<span class="spacer"></span>
+			<button class="tab close" :title="__('Close panel')" @click="s.rightOpen = false">&times;</button>
 		</div>
 		<div class="content">
 			<ChecksPanel v-if="s.panel === 'checks'" />
@@ -68,6 +71,17 @@ const tabs = computed(() => [
 	color: var(--text-color);
 	border-bottom-color: var(--primary);
 	font-weight: 600;
+}
+.spacer {
+	flex: 1;
+}
+.tab.close {
+	font-size: var(--text-lg);
+	line-height: 1;
+	padding: 8px 6px;
+}
+.tab.close:hover {
+	color: var(--text-color);
 }
 .badge {
 	font-size: 10px;

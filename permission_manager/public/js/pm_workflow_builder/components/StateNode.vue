@@ -1,10 +1,11 @@
 <!-- permission_manager/public/js/pm_workflow_builder/components/StateNode.vue
-     A state: the pill of Frappe's workflow builder, coloured by docstatus, with a Start tag
-     on the state new documents begin in and small marks for its automation. -->
+     A state as a card: its name, who acts at it (the approvers of the routes out of it), its
+     document status, and small marks: send-back routes folded away (↩ n), automation, checks.
+     While a state or route is selected, cards it does not touch fade. -->
 <script setup>
 import { computed, inject } from "vue";
 import { Handle } from "@vue-flow/core";
-import { statusLabel } from "../model.js";
+import { statusLabel, whoActs } from "../model.js";
 
 const props = defineProps({
 	id: { type: String, required: true },
@@ -28,29 +29,60 @@ const problems = computed(() => {
 	return s.lint.filter((f) => f.state === name && f.severity !== "info").length;
 });
 const hasSla = computed(() => +props.data.sla_reminder_days || +props.data.sla_escalate_days);
+const who = computed(() => whoActs(props.id, s.routes));
+const whoText = computed(() => {
+	const w = who.value;
+	if (!w.length) return "";
+	return w.length === 1 ? w[0] : `${w[0]} +${w.length - 1}`;
+});
+const fold = computed(() => store.fold.value);
+// folded routes touching this state that are not drawn right now
+const folded = computed(
+	() => s.routes.filter((r) => (r.from === props.id || r.to === props.id) && !store.routeShown(r)).length
+);
+const side = computed(() => fold.value.backRegion.has(props.id));
+const lost = computed(() => !fold.value.reach.has(props.id) && !side.value);
+const dim = computed(() => {
+	const sel = s.selection;
+	if (!sel || s.simHighlight) return false;
+	if (sel.type === "state") {
+		if (sel.key === props.id) return false;
+		return !s.routes.some(
+			(r) => (r.from === sel.key && r.to === props.id) || (r.to === sel.key && r.from === props.id)
+		);
+	}
+	const r = store.routeByKey(sel.key);
+	return !r || (r.from !== props.id && r.to !== props.id);
+});
+const foldTitle = computed(() =>
+	__("{0} send-back route(s) hidden. Select this state, or Show send-backs, to see them.", [folded.value])
+);
 </script>
 
 <template>
 	<div
 		class="pmwfb-state"
-		:class="[kind, sim, { start: isStart, sel: selected, optional: +data.is_optional_state, ghost: data._ghost }]"
+		:class="[kind, sim, { start: isStart, sel: selected, optional: +data.is_optional_state, ghost: data._ghost, dim, side, lost }]"
 	>
 		<span v-if="isStart" class="tag start-tag">{{ __("Start") }}</span>
 		<span v-if="problems" class="tag warn-tag" :title="__('Checks found something here')">{{ problems }}</span>
 		<div class="label">{{ data.state || __("Pick a state") }}</div>
+		<div v-if="whoText" class="who" :title="__('Acts here: {0}', [who.join(', ')])">{{ whoText }}</div>
 		<div class="meta">
-			<span>{{ statusLabel(data.doc_status) }}</span>
+			<span class="status">{{ statusLabel(data.doc_status) }}</span>
+			<span v-if="folded" class="mark back" :title="foldTitle">&#8617; {{ folded }}</span>
 			<span v-if="+data.notify_on_enter" class="mark" :title="__('Notifies when entered')">{{ __("notify") }}</span>
 			<span v-if="hasSla" class="mark" :title="__('Own reminder / escalation')">{{ __("SLA") }}</span>
+			<span v-if="lost" class="mark lost-mark" :title="__('No route from the start state leads here')">{{ __("unreachable") }}</span>
 		</div>
 		<Handle
-			v-for="side in sides"
-			:key="side"
-			:id="side"
+			v-for="h in sides"
+			:key="h"
+			:id="h"
 			type="source"
-			:position="side"
+			:position="h"
 			class="pmwfb-handle"
-			:class="'h-' + side"
+			:class="'h-' + h"
 		/>
 	</div>
 </template>
@@ -58,15 +90,14 @@ const hasSla = computed(() => +props.data.sla_reminder_days || +props.data.sla_e
 <style scoped>
 .pmwfb-state {
 	position: relative;
-	min-width: 130px;
-	max-width: 190px;
-	padding: 10px 22px 8px;
-	border-radius: var(--border-radius-full, 999px);
+	width: 200px;
+	padding: 9px 12px 8px;
+	border-radius: 10px;
 	background: var(--fg-color);
-	border: 1px solid var(--gray-600);
-	box-shadow: var(--shadow-base);
+	border: 1px solid var(--gray-400, #c0c6cc);
+	border-left: 4px solid var(--gray-500, #98a1a9);
+	box-shadow: var(--shadow-sm);
 	color: var(--text-color);
-	text-align: center;
 	transition: opacity 0.15s ease, box-shadow 0.15s ease;
 }
 .pmwfb-state .label {
@@ -75,27 +106,65 @@ const hasSla = computed(() => +props.data.sla_reminder_days || +props.data.sla_e
 	line-height: 1.3;
 	word-break: break-word;
 }
+.pmwfb-state .who {
+	margin-top: 2px;
+	font-size: var(--text-sm);
+	color: var(--text-muted);
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+.pmwfb-state .who::before {
+	content: "\1F464";
+	font-size: 10px;
+	margin-right: 4px;
+	filter: grayscale(1);
+	opacity: 0.7;
+}
 .pmwfb-state .meta {
 	display: flex;
-	gap: 6px;
-	justify-content: center;
+	flex-wrap: wrap;
+	gap: 4px;
+	align-items: center;
+	margin-top: 5px;
 	font-size: var(--text-xs);
 	color: var(--text-muted);
-	margin-top: 2px;
 }
 .pmwfb-state .mark {
-	padding: 0 5px;
+	padding: 0 6px;
 	border-radius: 8px;
 	background: var(--bg-blue, #e7f1ff);
 	color: var(--blue-600, #2563eb);
+	line-height: 16px;
+}
+.pmwfb-state .mark.back {
+	background: var(--bg-red, #fdecec);
+	color: var(--red-600, #dc2626);
+	font-weight: 600;
+}
+.pmwfb-state .mark.lost-mark {
+	background: var(--bg-orange, #fff3e8);
+	color: var(--orange-600, #ea580c);
 }
 .pmwfb-state.submitted {
-	border-color: var(--green-600, #16a34a);
+	border-left-color: var(--green-600, #16a34a);
 	background: var(--bg-green, #e9f8ee);
 }
 .pmwfb-state.cancelled {
-	border-color: var(--red-500, #ef4444);
+	border-left-color: var(--red-500, #ef4444);
 	background: var(--bg-red, #fdecec);
+}
+.pmwfb-state.start {
+	border-left-color: var(--blue-500, #3b82f6);
+}
+.pmwfb-state.side {
+	border-left-color: var(--red-400, #f87171);
+	border-style: dashed;
+	border-left-style: solid;
+}
+.pmwfb-state.lost {
+	border-color: var(--orange-400, #fb923c);
+	border-style: dashed;
 }
 .pmwfb-state.optional .label {
 	font-style: italic;
@@ -107,12 +176,16 @@ const hasSla = computed(() => +props.data.sla_reminder_days || +props.data.sla_e
 .pmwfb-state.sel {
 	outline: 2px solid var(--primary);
 	outline-offset: 2px;
+	box-shadow: var(--shadow-md);
+}
+.pmwfb-state.dim {
+	opacity: 0.3;
 }
 .pmwfb-state.sim-on {
 	box-shadow: 0 0 0 3px var(--blue-300, #93c5fd), var(--shadow-base);
 }
 .pmwfb-state.sim-off {
-	opacity: 0.35;
+	opacity: 0.3;
 }
 .tag {
 	position: absolute;
@@ -124,7 +197,7 @@ const hasSla = computed(() => +props.data.sla_reminder_days || +props.data.sla_e
 	font-weight: 600;
 }
 .start-tag {
-	left: 12px;
+	left: 10px;
 	background: var(--gray-800, #1f2937);
 	color: #fff;
 }
@@ -134,10 +207,10 @@ const hasSla = computed(() => +props.data.sla_reminder_days || +props.data.sla_e
 	color: #fff;
 }
 .pmwfb-handle {
-	width: 9px;
-	height: 9px;
+	width: 10px;
+	height: 10px;
 	border-radius: 50%;
-	background: var(--gray-500);
+	background: var(--primary);
 	border: 2px solid var(--fg-color);
 	opacity: 0;
 	transition: opacity 0.15s ease;

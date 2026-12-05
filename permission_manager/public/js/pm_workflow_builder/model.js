@@ -95,8 +95,12 @@ export function copyRow(row, order) {
 	return out;
 }
 
+// Same as workflow_builder.LAYOUT_VERSION. Positions saved by an older layout are laid out again.
+export const LAYOUT_VERSION = 2;
+
 export function fromServer(data) {
-	const positions = (data.layout && data.layout.positions) || {};
+	const layout = data.layout || {};
+	const positions = (+layout.version >= LAYOUT_VERSION && layout.positions) || {};
 	const states = (data.states || []).map((r) => {
 		const pos = positions[r.state];
 		return { ...r, _key: uid("s"), x: pos ? pos.x : null, y: pos ? pos.y : null };
@@ -204,6 +208,64 @@ export function approverSummary(route) {
 	});
 	if (!names.length) return __("No approver");
 	return names.length === 1 ? names[0] : `${names[0]} +${names.length - 1}`;
+}
+
+// Who acts at a state: the approvers of every route out of it, in order.
+export function whoActs(stateKey, routes) {
+	const names = [];
+	routes.forEach((r) => {
+		if (r.from !== stateKey) return;
+		r.rows.forEach((t) => {
+			const label = +t.use_approver_matrix ? __("Chain L{0}", [t.matrix_level || 1]) : t.allowed;
+			if (label && !names.includes(label)) names.push(label);
+		});
+	});
+	return names;
+}
+
+// What the canvas folds away unless asked. `reach`: states the start state reaches by forward
+// routes. `backRegion`: states only a send-back reaches (Rejected), and what they lead to.
+// `folded`: route keys of every send-back route and of every route out of the back region
+// (Rejected -> Send for Approval -> ...), which repeat the forward routes.
+export function foldInfo(states, routes) {
+	const start = states.length ? states[0]._key : null;
+	const out = {};
+	routes.forEach((r) => {
+		if (r.from === r.to || isBackRoute(r)) return;
+		(out[r.from] = out[r.from] || []).push(r.to);
+	});
+	const reach = new Set();
+	const queue = [];
+	if (start) {
+		reach.add(start);
+		queue.push(start);
+	}
+	while (queue.length) {
+		const k = queue.shift();
+		(out[k] || []).forEach((n) => {
+			if (!reach.has(n)) {
+				reach.add(n);
+				queue.push(n);
+			}
+		});
+	}
+	const backRegion = new Set();
+	let grew = true;
+	while (grew) {
+		grew = false;
+		routes.forEach((r) => {
+			if (r.from === r.to || reach.has(r.to) || backRegion.has(r.to)) return;
+			if ((reach.has(r.from) && isBackRoute(r)) || backRegion.has(r.from)) {
+				backRegion.add(r.to);
+				grew = true;
+			}
+		});
+	}
+	const folded = new Set();
+	routes.forEach((r) => {
+		if (r.from !== r.to && (isBackRoute(r) || backRegion.has(r.from))) folded.add(r.key);
+	});
+	return { reach, backRegion, folded };
 }
 
 // Field names a condition reads: doc.x and doc.get("x").

@@ -5,10 +5,14 @@
 // is one step), refreshes the "Not Saved" indicator and schedules the server checks against
 // the unsaved graph. Structural edits (states / routes added, removed, re-pointed, renamed)
 // also bump `structure`, which tells the canvas to rebuild its nodes and edges.
+//
+// Send-back routes (and routes out of states only a send-back reaches) are folded away on the
+// canvas unless `showBack` is on, or they touch the selection or the simulated path.
 
-import { reactive } from "vue";
+import { computed, reactive } from "vue";
 import {
 	copyRow,
+	foldInfo,
 	fromServer,
 	isBackRoute,
 	maxOrder,
@@ -40,7 +44,8 @@ export function createStore({ workflow, page }) {
 		lint: [],
 		linting: false,
 		panel: "checks",
-		rightOpen: true,
+		rightOpen: false,
+		showBack: false,
 		sim: null,
 		simHighlight: null, // {states: Set<key>, routes: Set<key>}
 		dirty: false,
@@ -56,6 +61,7 @@ export function createStore({ workflow, page }) {
 	let lintTimer = null;
 	let lintSeq = 0;
 	const ui = { focus: null, fit: null }; // set by the canvas
+	const fold = computed(() => foldInfo(state.states, state.routes));
 
 	const beforeUnload = (e) => {
 		if (state.dirty) {
@@ -109,11 +115,23 @@ export function createStore({ workflow, page }) {
 		if (!state.dirty && !state.saving) load({ keepSelection: true });
 	}
 
+	// A Frappe control puts its value into the model on change (blur), and a Link only once the
+	// server has checked the value. Before reading the model to save or simulate, finish the
+	// field being typed in: blur it, then wait for the checks that started.
+	async function settle() {
+		const el = document.activeElement;
+		if (el && el !== document.body && el.closest && el.closest(".pmwfb") && el.blur) el.blur();
+		await new Promise((resolve) => setTimeout(resolve, 60));
+		if (frappe.after_ajax) await new Promise((resolve) => frappe.after_ajax(() => resolve()));
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		flushCommit();
+	}
+
 	async function save() {
 		if (!state.canWrite || state.saving) return;
-		flushCommit();
 		state.saving = true;
 		try {
+			await settle();
 			const r = await frappe.call({
 				method: API + "save_builder",
 				args: { workflow, payload: toPayload(state) },
@@ -473,6 +491,7 @@ export function createStore({ workflow, page }) {
 	// ── simulate ──
 
 	async function simulate(form) {
+		await settle();
 		const args = {
 			workflow,
 			docname: form.mode === "document" ? form.docname || null : null,
@@ -519,6 +538,23 @@ export function createStore({ workflow, page }) {
 		state.simHighlight = null;
 	}
 
+	// ── what the canvas draws ──
+
+	// A folded route is drawn when send-backs are shown, or when it touches the selection or
+	// lies on the simulated path.
+	function routeShown(route) {
+		if (state.showBack || !fold.value.folded.has(route.key)) return true;
+		const sel = state.selection;
+		if (sel && sel.type === "route" && sel.key === route.key) return true;
+		if (sel && sel.type === "state" && (route.from === sel.key || route.to === sel.key)) return true;
+		return !!(state.simHighlight && state.simHighlight.routes.has(route.key));
+	}
+
+	function openPanel(id) {
+		state.panel = id;
+		state.rightOpen = true;
+	}
+
 	function dispose() {
 		if (commitTimer) clearTimeout(commitTimer);
 		if (lintTimer) clearTimeout(lintTimer);
@@ -528,6 +564,9 @@ export function createStore({ workflow, page }) {
 	return {
 		state,
 		ui,
+		fold,
+		routeShown,
+		openPanel,
 		load,
 		refreshIfClean,
 		save,

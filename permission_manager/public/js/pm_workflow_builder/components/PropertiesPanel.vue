@@ -1,10 +1,12 @@
 <!-- permission_manager/public/js/pm_workflow_builder/components/PropertiesPanel.vue
      The left panel: the workflow's own settings when nothing is selected, else the selected
-     state or route. A route lists its rows (one per approver / condition); rows generated from
-     PM Approval Group are read-only, since the next rebuild would undo an edit made here. -->
+     state or route. A state shows where the document can go from it and how it gets there,
+     with its rarer settings folded away. A route lists its rows (one per approver /
+     condition); rows generated from PM Approval Group are read-only, since the next rebuild
+     would undo an edit made here. -->
 <script setup>
-import { computed, inject } from "vue";
-import { DOC_STATUS, isBackRoute } from "../model.js";
+import { computed, inject, ref, watch } from "vue";
+import { DOC_STATUS, approverSummary, isBackRoute } from "../model.js";
 import FieldList from "./FieldList.vue";
 import ConditionBuilder from "./ConditionBuilder.vue";
 
@@ -26,12 +28,18 @@ const selected = computed(() => {
 	return sel.type === "state" ? store.stateByKey(sel.key) : store.routeByKey(sel.key);
 });
 
-const stateGroups = [
-	["state", "doc_status", "edit_permission_type", "allow_edit", "is_optional_state", "avoid_status_override"],
-	["send_email", "next_action_email_template", "message", "update_field", "update_value", "company"],
-	["notify_on_enter", "notify_recipients", "notify_creator", "sla_reminder_days", "sla_escalate_days", "sla_escalate_to"],
+const stateMain = ["state", "doc_status", "edit_permission_type", "allow_edit"];
+const stateMore = [
+	"is_optional_state",
+	"avoid_status_override",
+	"send_email",
+	"next_action_email_template",
+	"message",
+	"update_field",
+	"update_value",
+	"company",
 ];
-const groupTitles = ["State", "On entering", "Automation"];
+const stateAuto = ["notify_on_enter", "notify_recipients", "notify_creator", "sla_reminder_days", "sla_escalate_days", "sla_escalate_to"];
 
 const stateOverrides = computed(() => ({
 	doc_status: {
@@ -64,15 +72,30 @@ const stateOptions = computed(() =>
 
 const isStart = computed(() => selected.value && s.states[0] && s.states[0]._key === selected.value._key);
 
+const stateName = (key) => store.stateByKey(key)?.state || __("(unnamed state)");
+
+// routes out of / into the selected state, forward ones first
 const connections = computed(() => {
 	if (s.selection?.type !== "state") return { into: [], out: [] };
 	const key = s.selection.key;
-	const name = (k) => store.stateByKey(k)?.state || "?";
+	const item = (r, other) => ({ r, other: stateName(other), back: isBackRoute(r), who: approverSummary(r) });
+	const order = (a, b) => a.back - b.back;
 	return {
-		into: s.routes.filter((r) => r.to === key && r.from !== key).map((r) => ({ r, label: `${name(r.from)} → ${r.action || "?"}` })),
-		out: s.routes.filter((r) => r.from === key).map((r) => ({ r, label: `${r.action || "?"} → ${name(r.to)}` })),
+		out: s.routes.filter((r) => r.from === key).map((r) => item(r, r.to)).sort(order),
+		into: s.routes.filter((r) => r.to === key && r.from !== key).map((r) => item(r, r.from)).sort(order),
 	};
 });
+
+const newTarget = ref("");
+watch(
+	() => s.selection,
+	() => (newTarget.value = "")
+);
+function addRouteHere() {
+	if (!newTarget.value || !selected.value) return;
+	store.addRoute(selected.value._key, newTarget.value);
+	newTarget.value = "";
+}
 
 const routeLocked = computed(() => selected.value?.rows?.some((t) => +t.is_generated));
 
@@ -97,7 +120,7 @@ function approvalGroupLink() {
 					</div>
 				</div>
 				<p class="hint text-muted">
-					{{ __("Select a state or a route on the canvas to edit it. Drag from a state's edge dot to another state to add a route.") }}
+					{{ __("Click a state to see who acts there and where the document can go next. Click a route's label to change who can take it. To add a route, drag from a state's dot to another state, or use New route on a state.") }}
 				</p>
 				<FieldList
 					doctype="PM Workflow"
@@ -116,6 +139,86 @@ function approvalGroupLink() {
 				<span v-if="isStart" class="badge">{{ __("Start") }}</span>
 			</div>
 			<div class="body">
+				<FieldList
+					doctype="PM Workflow Document State"
+					:fields="stateMain"
+					:doc="selected"
+					:doc-key="selected._key + ':' + s.structure"
+					:read-only="!s.canWrite"
+					:overrides="stateOverrides"
+					:structural="['state', 'doc_status']"
+				/>
+
+				<div class="group">{{ __("Where it can go from here") }}</div>
+				<div v-if="!connections.out.length" class="text-muted small">
+					{{ __("No route out: documents stop here.") }}
+				</div>
+				<div
+					v-for="c in connections.out"
+					:key="'o' + c.r.key"
+					class="conn"
+					:title="__('Edit this route')"
+					@click="store.select({ type: 'route', key: c.r.key })"
+				>
+					<div class="line">
+						<span class="act" :class="{ back: c.back }">{{ c.r.action || __("No action") }}</span>
+						<span class="arrow">&rarr;</span>
+						<span class="other">{{ c.other }}</span>
+					</div>
+					<div class="who">{{ c.who }}</div>
+				</div>
+				<div v-if="s.canWrite" class="add-route">
+					<select v-model="newTarget" class="form-control input-xs">
+						<option value="">{{ __("New route to...") }}</option>
+						<option v-for="o in stateOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
+					</select>
+					<button class="btn btn-xs btn-default" :disabled="!newTarget" @click="addRouteHere">{{ __("Add") }}</button>
+				</div>
+
+				<div class="group">{{ __("How documents get here") }}</div>
+				<div v-if="!connections.into.length" class="text-muted small">
+					{{ isStart ? __("Documents start here.") : __("No route leads here.") }}
+				</div>
+				<div
+					v-for="c in connections.into"
+					:key="'i' + c.r.key"
+					class="conn"
+					:title="__('Edit this route')"
+					@click="store.select({ type: 'route', key: c.r.key })"
+				>
+					<div class="line">
+						<span class="other">{{ c.other }}</span>
+						<span class="arrow">&rarr;</span>
+						<span class="act" :class="{ back: c.back }">{{ c.r.action || __("No action") }}</span>
+					</div>
+					<div class="who">{{ c.who }}</div>
+				</div>
+
+				<details class="more section">
+					<summary>{{ __("More settings") }}</summary>
+					<FieldList
+						doctype="PM Workflow Document State"
+						:fields="stateMore"
+						:doc="selected"
+						:doc-key="selected._key + ':more:' + s.structure"
+						:read-only="!s.canWrite"
+						:overrides="stateOverrides"
+						:structural="['is_optional_state']"
+					/>
+				</details>
+				<details class="more section">
+					<summary>{{ __("Notify and remind") }}</summary>
+					<FieldList
+						doctype="PM Workflow Document State"
+						:fields="stateAuto"
+						:doc="selected"
+						:doc-key="selected._key + ':auto:' + s.structure"
+						:read-only="!s.canWrite"
+						:overrides="stateOverrides"
+						:structural="['notify_on_enter', 'sla_reminder_days', 'sla_escalate_days']"
+					/>
+				</details>
+
 				<div v-if="s.canWrite" class="actions">
 					<button v-if="!isStart" class="btn btn-xs btn-default" @click="store.setStart(selected._key)">
 						{{ __("Make it the start state") }}
@@ -123,28 +226,6 @@ function approvalGroupLink() {
 					<button class="btn btn-xs btn-danger" @click="store.removeState(selected._key)">
 						{{ __("Delete state") }}
 					</button>
-				</div>
-				<template v-for="(group, gi) in stateGroups" :key="gi">
-					<div class="group">{{ __(groupTitles[gi]) }}</div>
-					<FieldList
-						doctype="PM Workflow Document State"
-						:fields="group"
-						:doc="selected"
-						:doc-key="selected._key + ':' + s.structure"
-						:read-only="!s.canWrite"
-						:overrides="stateOverrides"
-						:structural="['state', 'doc_status', 'notify_on_enter', 'sla_reminder_days', 'sla_escalate_days', 'is_optional_state']"
-					/>
-				</template>
-				<div class="group">{{ __("Routes") }}</div>
-				<div v-if="!connections.into.length && !connections.out.length" class="text-muted small">
-					{{ __("No route touches this state.") }}
-				</div>
-				<div v-for="c in connections.into" :key="'i' + c.r.key" class="conn" @click="store.select({ type: 'route', key: c.r.key })">
-					<span class="dir">{{ __("in") }}</span> {{ c.label }}
-				</div>
-				<div v-for="c in connections.out" :key="'o' + c.r.key" class="conn" @click="store.select({ type: 'route', key: c.r.key })">
-					<span class="dir out">{{ __("out") }}</span> {{ c.label }}
 				</div>
 			</div>
 		</template>
@@ -156,6 +237,13 @@ function approvalGroupLink() {
 				<span v-if="isBackRoute(selected)" class="badge back">{{ __("sends back") }}</span>
 			</div>
 			<div class="body">
+				<div class="story">
+					<span class="act" :class="{ back: isBackRoute(selected) }">{{ selected.action || __("No action") }}</span>
+					{{ __("moves the document from") }}
+					<a href="#" @click.prevent="store.select({ type: 'state', key: selected.from })">{{ stateName(selected.from) }}</a>
+					{{ __("to") }}
+					<a href="#" @click.prevent="store.select({ type: 'state', key: selected.to })">{{ stateName(selected.to) }}</a>.
+				</div>
 				<div v-if="routeLocked" class="alert-gen">
 					{{ __("Rows marked generated come from PM Approval Group and are rebuilt from it; change them there.") }}
 					<a href="#" @click.prevent="approvalGroupLink">{{ __("Open PM Approval Group") }}</a>
@@ -320,22 +408,66 @@ function approvalGroupLink() {
 }
 .conn {
 	font-size: var(--text-sm);
-	padding: 3px 6px;
-	border-radius: var(--border-radius-sm);
+	padding: 5px 8px;
+	margin-bottom: 4px;
+	border: 1px solid var(--border-color);
+	border-radius: var(--border-radius-md);
 	cursor: pointer;
 }
 .conn:hover {
-	background: var(--gray-100);
+	background: var(--gray-50, #f9fafb);
+	border-color: var(--gray-400, #c0c6cc);
 }
-.dir {
-	display: inline-block;
-	min-width: 28px;
-	font-size: 10px;
-	text-transform: uppercase;
+.conn .line {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 5px;
+}
+.conn .arrow {
 	color: var(--text-muted);
 }
-.dir.out {
-	color: var(--blue-600, #2563eb);
+.conn .other {
+	font-weight: 500;
+}
+.conn .who {
+	margin-top: 2px;
+	font-size: var(--text-xs);
+	color: var(--text-muted);
+}
+.act {
+	display: inline-block;
+	padding: 0 7px;
+	border-radius: 4px;
+	background: var(--gray-600, #6b6b6b);
+	color: #fff;
+	font-size: var(--text-xs);
+	line-height: 18px;
+	white-space: nowrap;
+}
+.act.back {
+	background: var(--red-500, #ef4444);
+}
+.add-route {
+	display: flex;
+	gap: 6px;
+	margin: 6px 0 4px;
+}
+.story {
+	font-size: var(--text-sm);
+	line-height: 1.7;
+	padding: 6px 8px;
+	margin-bottom: 10px;
+	border-radius: var(--border-radius-md);
+	background: var(--gray-50, #f9fafb);
+}
+.story a {
+	font-weight: 600;
+}
+details.section {
+	margin-top: 12px;
+	border-top: 1px solid var(--border-color);
+	padding-top: 8px;
 }
 .ends {
 	display: grid;
@@ -375,6 +507,9 @@ function approvalGroupLink() {
 	font-size: var(--text-sm);
 	color: var(--text-muted);
 	margin-bottom: 6px;
+}
+.actions:last-child {
+	margin-top: 16px;
 }
 .alert-gen {
 	font-size: var(--text-xs);

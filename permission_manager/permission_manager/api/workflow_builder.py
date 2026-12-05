@@ -118,6 +118,11 @@ def _rows_of(doc) -> tuple[list, list]:
 	return states, transitions
 
 
+# Version of the stored layout. 2: the layered left-to-right layout. The builder lays out again
+# the positions an older version saved, rather than show them.
+LAYOUT_VERSION = 2
+
+
 def _parse_layout(raw) -> dict:
 	"""The builder's own layout, or an empty one.
 
@@ -152,7 +157,7 @@ def _clean_layout(layout, state_names) -> str:
 				"x": round(float(pos.get("x") or 0), 1),
 				"y": round(float(pos.get("y") or 0), 1),
 			}
-	return json.dumps({"builder": "pm", "version": 1, "positions": positions}, sort_keys=True)
+	return json.dumps({"builder": "pm", "version": LAYOUT_VERSION, "positions": positions}, sort_keys=True)
 
 
 def is_back_route(row) -> bool:

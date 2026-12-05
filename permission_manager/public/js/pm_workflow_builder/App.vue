@@ -1,9 +1,11 @@
 <!-- permission_manager/public/js/pm_workflow_builder/App.vue
-     Layout of the builder: properties on the left, the Vue Flow canvas in the middle, checks /
-     simulator / automation / rows on the right. The canvas is rebuilt from the store whenever
-     `structure` changes; node positions flow back to the store when a drag ends. -->
+     Layout of the builder: properties on the left, the Vue Flow canvas in the middle, and a
+     right panel (checks / simulator / automation / rows) that the canvas toolbar opens.
+     The canvas is rebuilt from the store whenever `structure` changes; node positions flow
+     back to the store when a drag ends. Send-back routes stay folded away unless asked for or
+     selected, so the forward flow reads left to right. -->
 <script setup>
-import { inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { ConnectionMode, MarkerType, Panel, VueFlow, useVueFlow } from "@vue-flow/core";
 import { Background } from "@vue-flow/background";
 import StateNode from "./components/StateNode.vue";
@@ -24,16 +26,43 @@ const {
 	onNodeClick,
 	onEdgeClick,
 	onPaneClick,
-	onPaneReady,
+	onNodesInitialized,
 	fitView,
 	getViewport,
 	setCenter,
 	findNode,
 } = useVueFlow({ id: flowId });
 
-const MARKER = { type: MarkerType.ArrowClosed, width: 16, height: 16, color: "#687178" };
+const MARKER = { type: MarkerType.ArrowClosed, width: 16, height: 16, color: "#98a1a9" };
 const MARKER_BACK = { type: MarkerType.ArrowClosed, width: 16, height: 16, color: "#f87171" };
+const FIT = { padding: 0.15, maxZoom: 1 };
 let firstFit = true;
+
+const foldedCount = computed(() => store.fold.value.folded.size);
+const problems = computed(() => s.lint.filter((f) => f.severity !== "info").length);
+const sideTabs = computed(() => [
+	{ id: "checks", label: __("Checks"), badge: problems.value },
+	{ id: "simulate", label: __("Simulate"), badge: 0 },
+	{ id: "automation", label: __("Automation"), badge: 0 },
+	{ id: "rows", label: __("Rows"), badge: 0 },
+]);
+
+function rebuildEdges() {
+	const sel = s.selection;
+	setEdges(
+		s.routes
+			.filter((r) => store.routeShown(r))
+			.map((r) => ({
+				id: r.key,
+				type: "route",
+				source: r.from,
+				target: r.to,
+				data: r,
+				markerEnd: isBackRoute(r) ? MARKER_BACK : MARKER,
+				selected: !!sel && sel.type === "route" && sel.key === r.key,
+			}))
+	);
+}
 
 function rebuild() {
 	const sel = s.selection;
@@ -46,26 +75,17 @@ function rebuild() {
 			selected: !!sel && sel.type === "state" && sel.key === st._key,
 		}))
 	);
-	setEdges(
-		s.routes.map((r) => ({
-			id: r.key,
-			type: "route",
-			source: r.from,
-			target: r.to,
-			data: r,
-			markerEnd: isBackRoute(r) ? MARKER_BACK : MARKER,
-			selected: !!sel && sel.type === "route" && sel.key === r.key,
-		}))
-	);
-	if (firstFit && s.states.length) {
-		firstFit = false;
-		setTimeout(() => fitView({ padding: 0.2 }), 60);
-	}
+	rebuildEdges();
 }
 
 watch(
 	() => s.structure,
 	() => nextTick(rebuild)
+);
+
+// folded routes come and go with the selection, the toggle and the simulated path
+watch([() => s.selection, () => s.showBack, () => s.simHighlight, () => store.fold.value], () =>
+	nextTick(rebuildEdges)
 );
 
 // keep the canvas selection in step with the store (clicks in the panels select too)
@@ -89,26 +109,26 @@ onNodeDragStop((e) => {
 onNodeClick(({ node }) => store.select({ type: "state", key: node.id }));
 onEdgeClick(({ edge }) => store.select({ type: "route", key: edge.id }));
 onPaneClick(() => store.select(null));
-onPaneReady(() => {
-	if (s.states.length) {
-		firstFit = false;
-		fitView({ padding: 0.2 });
-	}
+// fit once the states have been measured
+onNodesInitialized(() => {
+	if (!firstFit) return;
+	firstFit = false;
+	fitView(FIT);
 });
 
-store.ui.fit = () => fitView({ padding: 0.2 });
+store.ui.fit = () => fitView(FIT);
 store.ui.focus = (sel) => {
 	let key = sel.key;
 	if (sel.type === "route") key = store.routeByKey(sel.key)?.from;
 	const st = store.stateByKey(key);
-	if (st) setCenter((st.x || 0) + 80, (st.y || 0) + 25, { zoom: Math.max(getViewport().zoom, 0.9), duration: 300 });
+	if (st) setCenter((st.x || 0) + 100, (st.y || 0) + 35, { zoom: Math.max(getViewport().zoom, 0.9), duration: 300 });
 };
 
 function addStateAtCentre() {
 	const vp = getViewport();
 	const rect = canvas.value ? canvas.value.getBoundingClientRect() : { width: 800, height: 600 };
-	const x = (rect.width / 2 - vp.x) / vp.zoom - 70;
-	const y = (rect.height / 2 - vp.y) / vp.zoom - 20;
+	const x = (rect.width / 2 - vp.x) / vp.zoom - 100;
+	const y = (rect.height / 2 - vp.y) / vp.zoom - 35;
 	store.addState({ x: Math.round(x), y: Math.round(y) });
 }
 
@@ -136,6 +156,8 @@ function onKey(e) {
 	} else if ((e.key === "Delete" || e.key === "Backspace") && s.selection && s.canWrite) {
 		e.preventDefault();
 		store.deleteSelection();
+	} else if (e.key === "Escape" && s.selection) {
+		store.select(null);
 	}
 }
 
@@ -159,7 +181,6 @@ onBeforeUnmount(() => document.removeEventListener("keydown", onKey));
 					:nodes-connectable="s.canWrite"
 					:delete-key-code="null"
 					:connection-radius="30"
-					fit-view-on-init
 					:min-zoom="0.2"
 					:max-zoom="2"
 					:default-viewport="{ zoom: 0.9 }"
@@ -170,30 +191,43 @@ onBeforeUnmount(() => document.removeEventListener("keydown", onKey));
 					<template #edge-route="props">
 						<RouteEdge v-bind="props" />
 					</template>
-					<Background pattern-color="#aaa" :gap="10" />
+					<Background pattern-color="#c8ccd0" :gap="16" />
 					<Panel position="top-left" class="pmwfb-toolbar">
 						<template v-if="s.canWrite">
 							<button class="btn btn-xs btn-default" @click="addStateAtCentre">+ {{ __("State") }}</button>
-							<button class="btn btn-xs btn-default" @click="store.layout()">{{ __("Auto layout") }}</button>
+							<button class="btn btn-xs btn-default" :title="__('Arrange the states left to right')" @click="store.layout()">
+								{{ __("Tidy up") }}
+							</button>
+							<span class="sep"></span>
 							<button class="btn btn-xs btn-default" :disabled="!s.canUndo" :title="__('Undo (Ctrl+Z)')" @click="store.undo()">
 								{{ __("Undo") }}
 							</button>
 							<button class="btn btn-xs btn-default" :disabled="!s.canRedo" :title="__('Redo (Ctrl+Y)')" @click="store.redo()">
 								{{ __("Redo") }}
 							</button>
-							<button class="btn btn-xs btn-default" :disabled="!s.selection" @click="store.deleteSelection()">
-								{{ __("Delete") }}
-							</button>
 							<button class="btn btn-xs btn-default" :disabled="!s.dirty" @click="store.reset()">
 								{{ __("Discard") }}
 							</button>
+							<span class="sep"></span>
 						</template>
 						<span v-else class="ro">{{ __("Read only") }}</span>
-						<button class="btn btn-xs btn-default" @click="fitView({ padding: 0.2 })">{{ __("Fit") }}</button>
+						<button
+							v-if="foldedCount"
+							class="btn btn-xs"
+							:class="s.showBack ? 'btn-primary' : 'btn-default'"
+							:title="__('Reject and send-back routes are hidden so the main flow is easy to follow. Select a state to see its own.')"
+							@click="s.showBack = !s.showBack"
+						>
+							{{ s.showBack ? __("Hide send-backs") : __("Show send-backs ({0})", [foldedCount]) }}
+						</button>
+						<button class="btn btn-xs btn-default" :title="__('Fit the whole workflow on screen')" @click="fitView(FIT)">
+							{{ __("Fit") }}
+						</button>
 					</Panel>
-					<Panel position="top-right" class="pmwfb-toolbar">
-						<button class="btn btn-xs btn-default" @click="s.rightOpen = !s.rightOpen">
-							{{ s.rightOpen ? __("Hide panel") : __("Show panel") }}
+					<Panel v-if="!s.rightOpen" position="top-right" class="pmwfb-toolbar">
+						<button v-for="t in sideTabs" :key="t.id" class="btn btn-xs btn-default" @click="store.openPanel(t.id)">
+							{{ t.label }}
+							<span v-if="t.badge" class="count">{{ t.badge }}</span>
 						</button>
 					</Panel>
 					<Panel position="bottom-left" class="pmwfb-legend">
@@ -201,7 +235,7 @@ onBeforeUnmount(() => document.removeEventListener("keydown", onKey));
 						<span class="lg submitted">{{ __("Submitted") }}</span>
 						<span class="lg cancelled">{{ __("Cancelled") }}</span>
 						<span class="lg back">{{ __("sends back") }}</span>
-						<span class="lg hint">{{ __("Drag from a state's dot to another state to add a route") }}</span>
+						<span v-if="foldedCount && !s.showBack" class="lg fold">&#8617; {{ __("hidden send-backs") }}</span>
 					</Panel>
 				</VueFlow>
 			</main>
@@ -234,7 +268,7 @@ onBeforeUnmount(() => document.removeEventListener("keydown", onKey));
 <style scoped lang="scss">
 .pmwfb {
 	display: grid;
-	grid-template-columns: 320px minmax(0, 1fr) 380px;
+	grid-template-columns: 300px minmax(0, 1fr) 380px;
 	height: calc(100vh - var(--navbar-height, 48px) - var(--page-head-height, 64px) - 40px);
 	min-height: 520px;
 	border: 1px solid var(--border-color);
@@ -243,7 +277,7 @@ onBeforeUnmount(() => document.removeEventListener("keydown", onKey));
 	overflow: hidden;
 
 	&.no-right {
-		grid-template-columns: 320px minmax(0, 1fr);
+		grid-template-columns: 300px minmax(0, 1fr);
 	}
 }
 .pmwfb-msg {
@@ -271,23 +305,43 @@ onBeforeUnmount(() => document.removeEventListener("keydown", onKey));
 	display: flex;
 	gap: 4px;
 	flex-wrap: wrap;
+	align-items: center;
 	padding: 4px;
 	border-radius: var(--border-radius);
 	background: var(--fg-color);
 	box-shadow: var(--shadow-sm);
 
+	.sep {
+		width: 1px;
+		align-self: stretch;
+		margin: 2px 2px;
+		background: var(--border-color);
+	}
 	.ro {
 		font-size: var(--text-xs);
 		padding: 2px 6px;
 		color: var(--text-muted);
 	}
+	.count {
+		display: inline-block;
+		min-width: 16px;
+		margin-left: 3px;
+		padding: 0 4px;
+		border-radius: 8px;
+		background: var(--orange-500, #f97316);
+		color: #fff;
+		font-size: 10px;
+		line-height: 15px;
+		text-align: center;
+	}
 }
 .pmwfb-legend {
 	display: flex;
-	gap: 8px;
+	gap: 10px;
 	flex-wrap: wrap;
 	align-items: center;
 	font-size: var(--text-xs);
+	color: var(--text-muted);
 	padding: 4px 8px;
 	border-radius: var(--border-radius);
 	background: var(--fg-color);
@@ -300,8 +354,9 @@ onBeforeUnmount(() => document.removeEventListener("keydown", onKey));
 		height: 10px;
 		margin-right: 4px;
 		vertical-align: -1px;
-		border-radius: 50%;
-		border: 1px solid var(--gray-600);
+		border-radius: 3px;
+		border: 1px solid var(--gray-500, #98a1a9);
+		border-left-width: 3px;
 		background: var(--fg-color);
 	}
 	.lg.submitted::before {
@@ -313,15 +368,16 @@ onBeforeUnmount(() => document.removeEventListener("keydown", onKey));
 		background: var(--bg-red, #fdecec);
 	}
 	.lg.back::before {
+		width: 16px;
 		border-radius: 0;
 		height: 0;
 		border: 0;
 		border-top: 2px dashed var(--red-400, #f87171);
 	}
-	.lg.hint {
-		color: var(--text-muted);
+	.lg.fold {
+		color: var(--red-600, #dc2626);
 	}
-	.lg.hint::before {
+	.lg.fold::before {
 		display: none;
 	}
 }
