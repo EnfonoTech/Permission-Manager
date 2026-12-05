@@ -35,7 +35,7 @@ const tabs = computed(() => [
 				<span v-if="t.badge !== ''" class="badge" :class="{ warn: t.id === 'checks' }">{{ t.badge }}</span>
 			</button>
 			<span class="spacer"></span>
-			<button class="tab close" :title="__('Close panel')" @click="s.rightOpen = false">&times;</button>
+			<button class="tab tab-close" :title="__('Close panel')" @click="s.rightOpen = false">&times;</button>
 		</div>
 		<div class="content">
 			<ChecksPanel v-if="s.panel === 'checks'" />
@@ -75,12 +75,12 @@ const tabs = computed(() => [
 .spacer {
 	flex: 1;
 }
-.tab.close {
+.tab.tab-close {
 	font-size: var(--text-lg);
 	line-height: 1;
 	padding: 8px 6px;
 }
-.tab.close:hover {
+.tab.tab-close:hover {
 	color: var(--text-color);
 }
 .badge {

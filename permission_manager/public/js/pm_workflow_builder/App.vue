@@ -127,6 +127,9 @@ onNodesInitialized(() => {
 });
 
 store.ui.fit = () => fitView(FIT);
+store.ui.fitTo = (keys) => {
+	if (keys.length) fitView({ ...FIT, padding: 0.3, nodes: keys, duration: 300 });
+};
 store.ui.focus = (sel) => {
 	let key = sel.key;
 	if (sel.type === "route") key = store.routeByKey(sel.key)?.from;

@@ -101,7 +101,7 @@ function onCode(e) {
 	<div class="pmwfb-cond">
 		<div class="head">
 			<span class="cond-label">{{ __("Condition") }}</span>
-			<div class="switch">
+			<div class="mode-switch">
 				<button
 					class="btn btn-xs"
 					:class="mode === 'builder' ? 'btn-primary' : 'btn-default'"
@@ -214,11 +214,11 @@ function onCode(e) {
 	font-size: var(--text-sm);
 	color: var(--text-muted);
 }
-.switch {
+.mode-switch {
 	flex: 0 0 auto;
 	white-space: nowrap;
 }
-.switch .btn + .btn {
+.mode-switch .btn + .btn {
 	margin-left: 4px;
 }
 .empty {

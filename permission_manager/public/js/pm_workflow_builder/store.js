@@ -60,7 +60,7 @@ export function createStore({ workflow, page }) {
 	let commitTimer = null;
 	let lintTimer = null;
 	let lintSeq = 0;
-	const ui = { focus: null, fit: null }; // set by the canvas
+	const ui = { focus: null, fit: null, fitTo: null }; // set by the canvas
 	const fold = computed(() => foldInfo(state.states, state.routes));
 
 	const beforeUnload = (e) => {
@@ -513,6 +513,9 @@ export function createStore({ workflow, page }) {
 		}
 		state.sim = r.message;
 		highlight(r.message);
+		// bring the path into view (the open panel may hide part of the canvas)
+		const keys = state.simHighlight ? [...state.simHighlight.states] : [];
+		setTimeout(() => ui.fitTo && ui.fitTo(keys), 60);
 	}
 
 	function highlight(result) {
