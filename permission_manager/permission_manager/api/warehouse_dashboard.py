@@ -9,7 +9,7 @@ Returns data scoped to the current user's warehouse(s):
 
 import frappe
 from frappe import _
-from frappe.utils import today, flt
+from frappe.utils import cint, flt, today
 
 
 @frappe.whitelist()
@@ -347,6 +347,24 @@ def _get_pending_approvals(user: str, roles: set, warehouses: list, is_manager: 
     if not actions:
         return []
 
+    # Drop rows nobody can decide BEFORE the per-document get_transitions below, which loads the
+    # whole Stock Entry and costs ~13 ms a row. On Steel Force 1,639 of 1,868 open actions sat at
+    # "Draft" on Stock Entries already submitted (docstatus 1), and the dashboard took 21 s to
+    # throw each one away. get_transitions only returns transitions FROM the document's state and
+    # throws when that state's doc_status differs from the document's, so a row whose
+    # (state, docstatus) pair offers no Accept / Reject in any active workflow can never pass the
+    # approve/reject filter further down. A Stock Entry with no state is left for get_transitions,
+    # which falls back to the workflow's first state.
+    decidable = _decidable_states("Stock Entry")
+    actions = [
+        a for a in actions
+        if not se_info[a.reference_name].workflow_state
+        or (se_info[a.reference_name].workflow_state, cint(se_info[a.reference_name].docstatus))
+        in decidable
+    ]
+    if not actions:
+        return []
+
     perm_rows = frappe.get_all(
         "PM Workflow Action Permitted Role",
         filters={"parent": ["in", [a.name for a in actions]]},
@@ -405,51 +423,13 @@ def _get_pending_approvals(user: str, roles: set, warehouses: list, is_manager: 
                 "available_actions": [],                # filled below
             })
 
-    # Attach the exact workflow actions the current user may apply inline
-    # (e.g. Accept / Reject). Uses the SAME resolver as apply_workflow
-    # (get_transitions → matrix + self-approval + condition checks) so the
-    # buttons rendered always match what the transition will actually accept —
-    # never offer an action that would fail with "Invalid Workflow Action".
-    try:
-        from permission_manager.permission_manager.workflow import get_transitions
-    except Exception:
-        get_transitions = None
-
-    for r in result:
-        if not get_transitions:
-            break
-        try:
-            trans = get_transitions(
-                {"doctype": r["reference_doctype"], "name": r["reference_name"]}
-            )
-            r["available_actions"] = [
-                {
-                    "action":              t.get("action"),
-                    "requires_comment":    bool(t.get("is_return_for_correction")),
-                    "requires_attachment": bool(t.get("require_attachment")),
-                }
-                for t in trans
-                if t.get("action")
-            ]
-        except Exception:
-            frappe.clear_last_message()
-            r["available_actions"] = []
-
-    # Keep only rows the current user can actually DECIDE on — an approve or
-    # reject action must be available. This drops submitter-only states such as
-    # a Draft whose only action is "Send for Acceptance" (that belongs to the
-    # creator, not the approver's Pending Approvals queue).
-    result = [
-        r for r in result
-        if any(_action_kind(a.get("action")) in ("approve", "reject")
-               for a in (r.get("available_actions") or []))
-    ]
-
     # Over-fulfilment (duplicate) guard: hide an MR's pending approvals ONLY when
     # the TOTAL transferred qty across its non-cancelled Stock Entries EXCEEDS the
     # requested qty — i.e. a genuine duplicate transfer was raised. Splitting one
     # MR across several Stock Entries that together stay within the requested qty
     # is legitimate partial fulfilment and must remain visible for approval.
+    # Runs before get_transitions: it is a per-row drop that does not depend on the
+    # actions, so doing it first only saves get_transitions calls.
     if result:
         se_names = [r["reference_name"] for r in result]
         mr_rows = frappe.get_all(
@@ -492,7 +472,81 @@ def _get_pending_approvals(user: str, roles: set, warehouses: list, is_manager: 
                 if se_to_mr.get(r["reference_name"]) not in over_fulfilled
             ]
 
+    # Attach the exact workflow actions the current user may apply inline
+    # (e.g. Accept / Reject). Uses the SAME resolver as apply_workflow
+    # (get_transitions → matrix + self-approval + condition checks) so the
+    # buttons rendered always match what the transition will actually accept —
+    # never offer an action that would fail with "Invalid Workflow Action".
+    try:
+        from permission_manager.permission_manager.workflow import get_transitions
+    except Exception:
+        get_transitions = None
+
+    for r in result:
+        if not get_transitions:
+            break
+        try:
+            trans = get_transitions(
+                {"doctype": r["reference_doctype"], "name": r["reference_name"]}
+            )
+            r["available_actions"] = [
+                {
+                    "action":              t.get("action"),
+                    "requires_comment":    bool(t.get("is_return_for_correction")),
+                    "requires_attachment": bool(t.get("require_attachment")),
+                }
+                for t in trans
+                if t.get("action")
+            ]
+        except Exception:
+            frappe.clear_last_message()
+            r["available_actions"] = []
+
+    # Keep only rows the current user can actually DECIDE on — an approve or
+    # reject action must be available. This drops submitter-only states such as
+    # a Draft whose only action is "Send for Acceptance" (that belongs to the
+    # creator, not the approver's Pending Approvals queue).
+    result = [
+        r for r in result
+        if any(_action_kind(a.get("action")) in ("approve", "reject")
+               for a in (r.get("available_actions") or []))
+    ]
+
     return result
+
+
+def _decidable_states(doctype: str) -> set:
+    """(state, docstatus) pairs from which an active PM Workflow of `doctype` offers an
+    approve or reject action.
+
+    A document's governing workflow is always one of the active workflows of its doctype
+    (get_workflow_name), so the union over all of them is a safe superset: a pair outside it
+    cannot get an Accept / Reject from get_transitions, whichever workflow governs the document.
+    """
+    workflows = frappe.get_all(
+        "PM Workflow", filters={"document_type": doctype, "is_active": 1}, pluck="name"
+    )
+    if not workflows:
+        return set()
+
+    deciding = {
+        (t.parent, t.state)
+        for t in frappe.get_all(
+            "PM Workflow Transition",
+            filters={"parent": ["in", workflows], "parenttype": "PM Workflow"},
+            fields=["parent", "state", "action"],
+        )
+        if _action_kind(t.action) in ("approve", "reject")
+    }
+    return {
+        (s.state, cint(s.doc_status))
+        for s in frappe.get_all(
+            "PM Workflow Document State",
+            filters={"parent": ["in", workflows], "parenttype": "PM Workflow"},
+            fields=["parent", "state", "doc_status"],
+        )
+        if (s.parent, s.state) in deciding
+    }
 
 
 def _action_kind(label: str) -> str:
