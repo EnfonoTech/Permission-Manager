@@ -100,7 +100,7 @@ function onCode(e) {
 <template>
 	<div class="pmwfb-cond">
 		<div class="head">
-			<span class="label">{{ __("Condition") }}</span>
+			<span class="cond-label">{{ __("Condition") }}</span>
 			<div class="switch">
 				<button
 					class="btn btn-xs"
@@ -210,9 +210,13 @@ function onCode(e) {
 	align-items: center;
 	margin-bottom: 6px;
 }
-.head .label {
+.head .cond-label {
 	font-size: var(--text-sm);
 	color: var(--text-muted);
+}
+.switch {
+	flex: 0 0 auto;
+	white-space: nowrap;
 }
 .switch .btn + .btn {
 	margin-left: 4px;

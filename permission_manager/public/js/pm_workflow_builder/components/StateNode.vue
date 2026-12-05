@@ -1,6 +1,7 @@
 <!-- permission_manager/public/js/pm_workflow_builder/components/StateNode.vue
      A state as a card: its name, who acts at it (the approvers of the routes out of it), its
-     document status, and small marks: send-back routes folded away (↩ n), automation, checks.
+     document status when not Draft, and small marks: hidden send-back routes (↩ n), automation,
+     checks.
      While a state or route is selected, cards it does not touch fade. -->
 <script setup>
 import { computed, inject } from "vue";
@@ -66,11 +67,11 @@ const foldTitle = computed(() =>
 	>
 		<span v-if="isStart" class="tag start-tag">{{ __("Start") }}</span>
 		<span v-if="problems" class="tag warn-tag" :title="__('Checks found something here')">{{ problems }}</span>
-		<div class="label">{{ data.state || __("Pick a state") }}</div>
+		<div class="st-name">{{ data.state || __("Pick a state") }}</div>
 		<div v-if="whoText" class="who" :title="__('Acts here: {0}', [who.join(', ')])">{{ whoText }}</div>
-		<div class="meta">
-			<span class="status">{{ statusLabel(data.doc_status) }}</span>
-			<span v-if="folded" class="mark back" :title="foldTitle">&#8617; {{ folded }}</span>
+		<span v-if="folded" class="tag fold-tag" :title="foldTitle">&#8617; {{ folded }}</span>
+		<div v-if="kind !== 'draft' || +data.notify_on_enter || hasSla || lost" class="meta">
+			<span v-if="kind !== 'draft'" class="status">{{ statusLabel(data.doc_status) }}</span>
 			<span v-if="+data.notify_on_enter" class="mark" :title="__('Notifies when entered')">{{ __("notify") }}</span>
 			<span v-if="hasSla" class="mark" :title="__('Own reminder / escalation')">{{ __("SLA") }}</span>
 			<span v-if="lost" class="mark lost-mark" :title="__('No route from the start state leads here')">{{ __("unreachable") }}</span>
@@ -100,7 +101,7 @@ const foldTitle = computed(() =>
 	color: var(--text-color);
 	transition: opacity 0.15s ease, box-shadow 0.15s ease;
 }
-.pmwfb-state .label {
+.pmwfb-state .st-name {
 	font-weight: 600;
 	font-size: var(--text-md);
 	line-height: 1.3;
@@ -137,10 +138,12 @@ const foldTitle = computed(() =>
 	color: var(--blue-600, #2563eb);
 	line-height: 16px;
 }
-.pmwfb-state .mark.back {
-	background: var(--bg-red, #fdecec);
-	color: var(--red-600, #dc2626);
+.pmwfb-state .status {
 	font-weight: 600;
+	color: var(--green-700, #15803d);
+}
+.pmwfb-state.cancelled .status {
+	color: var(--red-600, #dc2626);
 }
 .pmwfb-state .mark.lost-mark {
 	background: var(--bg-orange, #fff3e8);
@@ -166,7 +169,7 @@ const foldTitle = computed(() =>
 	border-color: var(--orange-400, #fb923c);
 	border-style: dashed;
 }
-.pmwfb-state.optional .label {
+.pmwfb-state.optional .st-name {
 	font-style: italic;
 }
 .pmwfb-state.ghost {
@@ -205,6 +208,15 @@ const foldTitle = computed(() =>
 	right: 10px;
 	background: var(--orange-500, #f97316);
 	color: #fff;
+}
+.fold-tag {
+	top: auto;
+	bottom: -9px;
+	right: 10px;
+	background: var(--fg-color);
+	border: 1px solid var(--red-300, #fca5a5);
+	color: var(--red-600, #dc2626);
+	line-height: 14px;
 }
 .pmwfb-handle {
 	width: 10px;

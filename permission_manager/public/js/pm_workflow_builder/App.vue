@@ -16,6 +16,7 @@ import { isBackRoute } from "./model.js";
 
 const store = inject("store");
 const s = store.state;
+const root = ref(null);
 const canvas = ref(null);
 const flowId = `pm-wfb-${Math.random().toString(36).slice(2, 8)}`;
 const {
@@ -26,6 +27,7 @@ const {
 	onNodeClick,
 	onEdgeClick,
 	onPaneClick,
+	onPaneReady,
 	onNodesInitialized,
 	fitView,
 	getViewport,
@@ -36,7 +38,13 @@ const {
 const MARKER = { type: MarkerType.ArrowClosed, width: 16, height: 16, color: "#98a1a9" };
 const MARKER_BACK = { type: MarkerType.ArrowClosed, width: 16, height: 16, color: "#f87171" };
 const FIT = { padding: 0.15, maxZoom: 1 };
-let firstFit = true;
+// fit once, when the states are measured AND the pane can move (fitView is a no-op before)
+const ready = { pane: false, nodes: false, fitted: false };
+function firstFit() {
+	if (ready.fitted || !ready.pane || !ready.nodes) return;
+	ready.fitted = true;
+	fitView(FIT);
+}
 
 const foldedCount = computed(() => store.fold.value.folded.size);
 const problems = computed(() => s.lint.filter((f) => f.severity !== "info").length);
@@ -109,11 +117,13 @@ onNodeDragStop((e) => {
 onNodeClick(({ node }) => store.select({ type: "state", key: node.id }));
 onEdgeClick(({ edge }) => store.select({ type: "route", key: edge.id }));
 onPaneClick(() => store.select(null));
-// fit once the states have been measured
+onPaneReady(() => {
+	ready.pane = true;
+	firstFit();
+});
 onNodesInitialized(() => {
-	if (!firstFit) return;
-	firstFit = false;
-	fitView(FIT);
+	ready.nodes = true;
+	firstFit();
 });
 
 store.ui.fit = () => fitView(FIT);
@@ -161,12 +171,31 @@ function onKey(e) {
 	}
 }
 
-onMounted(() => document.addEventListener("keydown", onKey));
-onBeforeUnmount(() => document.removeEventListener("keydown", onKey));
+// Clicking a state focuses it, and the browser then scrolls the canvas container to show it,
+// although that container hides its overflow. The canvas pans by its own transform; a
+// scrolled container only shifts the toolbars and the drawing out of line, so undo it.
+function unscroll(e) {
+	const el = e.target;
+	if (!(el instanceof Element)) return;
+	const pinned = el === root.value || el.classList.contains("vue-flow") || el.classList.contains("pmwfb-canvas");
+	if (pinned && (el.scrollLeft || el.scrollTop)) {
+		el.scrollLeft = 0;
+		el.scrollTop = 0;
+	}
+}
+
+onMounted(() => {
+	document.addEventListener("keydown", onKey);
+	root.value.addEventListener("scroll", unscroll, true);
+});
+onBeforeUnmount(() => {
+	document.removeEventListener("keydown", onKey);
+	root.value?.removeEventListener("scroll", unscroll, true);
+});
 </script>
 
 <template>
-	<div class="pmwfb" :class="{ 'no-right': !s.rightOpen }">
+	<div ref="root" class="pmwfb" :class="{ 'no-right': !s.rightOpen }">
 		<div v-if="s.loading" class="pmwfb-msg text-muted">{{ __("Loading workflow...") }}</div>
 		<div v-else-if="s.error" class="pmwfb-msg text-danger">{{ s.error }}</div>
 		<template v-else>
@@ -300,6 +329,11 @@ onBeforeUnmount(() => document.removeEventListener("keydown", onKey));
 	min-width: 0;
 	min-height: 0;
 	background: var(--bg-color);
+
+	// not a scroll container at all, so focusing a state cannot scroll it (see unscroll)
+	:deep(.vue-flow) {
+		overflow: clip;
+	}
 }
 .pmwfb-toolbar {
 	display: flex;
