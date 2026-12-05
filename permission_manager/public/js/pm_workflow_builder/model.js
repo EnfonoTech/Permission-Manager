@@ -12,11 +12,15 @@ export function uid(prefix) {
 	return `${prefix}-${Date.now().toString(36)}-${seq.toString(36)}`;
 }
 
-export const BACK_ACTION_RE = /^\s*(reject|return|send\s*back|decline|revert)/i;
+// Same rule as workflow_builder.is_back_route: the verb anywhere ("Reject", "Finance Reject"),
+// unless the action leads with a forward verb ("Approve Return").
+export const BACK_ACTION_RE = /\b(reject|return|send\s*back|decline|revert)/i;
+export const FORWARD_LEAD_RE = /^\s*(approve|accept|submit|confirm|verify|send\s+for)\b/i;
 
 export function isBackRoute(route) {
+	const action = route.action || "";
 	return (
-		BACK_ACTION_RE.test(route.action || "") ||
+		(BACK_ACTION_RE.test(action) && !FORWARD_LEAD_RE.test(action)) ||
 		(route.rows || []).some((r) => +r.is_return_for_correction)
 	);
 }

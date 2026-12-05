@@ -77,7 +77,10 @@ STANDARD_DOC_FIELDS = (
 )
 
 # An action whose name starts like this sends the document back rather than forward.
-BACK_ACTION_RE = re.compile(r"^\s*(reject|return|send\s*back|decline|revert)", re.IGNORECASE)
+# An action that sends a document back: the verb anywhere ("Reject", "Finance Reject",
+# "Return for Correction"), unless the action leads with a forward verb ("Approve Return").
+BACK_ACTION_RE = re.compile(r"\b(reject|return|send\s*back|decline|revert)", re.IGNORECASE)
+FORWARD_LEAD_RE = re.compile(r"^\s*(approve|accept|submit|confirm|verify|send\s+for)\b", re.IGNORECASE)
 DOC_ATTR_RE = re.compile(r"\bdoc\.([A-Za-z_][A-Za-z0-9_]*)")
 DOC_GET_RE = re.compile(r"\bdoc\.get\(\s*[\"']([A-Za-z0-9_]+)[\"']")
 DOC_METHODS = frozenset(("get", "items", "keys", "values"))
@@ -154,7 +157,10 @@ def _clean_layout(layout, state_names) -> str:
 
 def is_back_route(row) -> bool:
 	"""A route that sends a document back (reject / return for correction)."""
-	return bool(cint(row.get("is_return_for_correction")) or BACK_ACTION_RE.match(cstr(row.get("action"))))
+	if cint(row.get("is_return_for_correction")):
+		return True
+	action = cstr(row.get("action"))
+	return bool(BACK_ACTION_RE.search(action)) and not FORWARD_LEAD_RE.match(action)
 
 
 def get_doc_fields(document_type: str) -> list[dict]:
