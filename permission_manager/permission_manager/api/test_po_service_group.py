@@ -129,8 +129,7 @@ def _generate(groups):
 		seen["states"], seen["transitions"] = states, transitions
 
 	with patch.object(ag.frappe.db, "exists", return_value=True), patch.object(ag, "_build", record), \
-			patch.object(ag, "guard_po_plain_routes", return_value=0), \
-			patch.object(ag, "apply_po_foreign_two_step", return_value=0):
+			patch.object(ag, "guard_po_plain_routes", return_value=0):
 		ag._build_po(groups)
 	return seen["states"], seen["transitions"]
 
