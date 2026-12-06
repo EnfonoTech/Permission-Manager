@@ -724,9 +724,11 @@ def get_upcoming_approvals() -> list:
     first_per_doc: dict = {}
     for a in actions:
         first_per_doc.setdefault((a.reference_doctype, a.reference_name), a)
-    # a document already at a step of mine is in Pending, not coming
+    # a document already at a step of mine is in Pending, not coming; one still at its first
+    # state is an unsent draft, with its author until it is sent
     candidates = {k: a for k, a in first_per_doc.items()
-                  if not any(a.workflow_state in mine.get(n, set()) for n in wf_of_doctype.get(k[0], []))}
+                  if not any(a.workflow_state in mine.get(n, set()) for n in wf_of_doctype.get(k[0], []))
+                  and not any(a.workflow_state == first_state.get(n) for n in wf_of_doctype.get(k[0], []))}
     if not candidates:
         return []
     openable = _documents_user_can_open(list(candidates))
