@@ -50,6 +50,9 @@ def get_approval_preview(doctype: str, docname: str) -> dict:
     for df in meta.fields:
         if df.fieldtype not in _TEXT_TYPES or df.hidden or df.fieldname in _SKIP_TEXT:
             continue
+        # addresses are printed blocks, not something the person who raised it wrote
+        if "address" in df.fieldname or df.fieldname.endswith("_display"):
+            continue
         text = strip_html(cstr(doc.get(df.fieldname))).strip()
         if not text:
             continue
