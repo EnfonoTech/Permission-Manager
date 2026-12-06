@@ -179,6 +179,8 @@ accounting_dimension_doctypes = ["PM Workflow"]
 scheduler_events = {
     "daily": [
         "permission_manager.permission_manager.api.approvals.send_approval_reminders",
+        # open approvals nobody is able to act on, in one digest to the System Managers
+        "permission_manager.permission_manager.api.approval_requests.flag_stuck_approvals",
     ],
 }
 

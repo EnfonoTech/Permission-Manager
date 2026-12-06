@@ -1,44 +1,20 @@
 // Permission Manager — Approval Inbox Component
 // Author: siva <siva@enfono.com>
+//
+// One flat list of what is waiting on me, sortable and filterable on what the decision turns on
+// (party, amount, company, how long it has been on my desk), with bulk actions that can only touch
+// the rows on screen and press the action that MEANS approve or reject. Beside it: what I raised
+// and where it is (My Requests), what my team raised (My Team), what came back to me (Sent Back),
+// what I did (History), and an out-of-office switch.
+//
+// The server decides the rules (which buttons a user may press, when a reason or a file is
+// required, whose document is whose) and sends them with each row; the page only draws them.
 
 import { esc } from "../utils/helpers";
 
-const CATEGORY_META = {
-    "Approval Pending":        { color: "ps-ai-grp-approval", icon: "review"  },
-    "Decision Pending":        { color: "ps-ai-grp-decision", icon: "branch"  },
-    "Acknowledgement Pending": { color: "ps-ai-grp-ack",      icon: "tick"    },
-};
+const API = "permission_manager.permission_manager.api.";
 
-// Color action buttons by semantics, not list position
-function _action_btn_class(action_name) {
-    const n = (action_name || "").toLowerCase();
-    if (/\b(accept|approve|submit|confirm|complete|done|pass)\b/.test(n)) return "btn-success";
-    if (/\b(reject|decline|cancel|return|refuse|deny|refuse)\b/.test(n)) return "btn-danger";
-    return "btn-default";
-}
-
-// Rank actions so the positive/primary action (Accept, Approve…) comes first
-// and the negative one (Reject, Return…) last. This drives both the on-screen
-// button order AND the bulk-action indexing (index 0 = approve, 1 = reject),
-// keeping the two in sync.
-function _action_rank(action_name) {
-    const cls = _action_btn_class(action_name);
-    if (cls === "btn-success") return 0;
-    if (cls === "btn-danger")  return 2;
-    return 1;
-}
-
-// Reorder each item's available_actions in place using the semantic rank.
-// Array.sort is stable, so actions of equal rank keep their original order.
-function _order_actions(data) {
-    (data && data.groups || []).forEach((g) => {
-        (g.items || []).forEach((item) => {
-            if (Array.isArray(item.available_actions)) {
-                item.available_actions.sort((a, b) => _action_rank(a) - _action_rank(b));
-            }
-        });
-    });
-}
+const CATEGORY_LABELS = ["Approval Pending", "Decision Pending", "Acknowledgement Pending"];
 
 const PRIORITY_CLASS = {
     Critical: "ps-ai-pri-critical",
@@ -47,18 +23,91 @@ const PRIORITY_CLASS = {
     Medium:   "ps-ai-pri-medium",
     Low:      "ps-ai-pri-low",
 };
+const PRIORITY_WEIGHT = { Critical: 0, Urgent: 0, High: 1, Medium: 2, Low: 3 };
+
+// Color action buttons by semantics, not list position
+function _action_btn_class(action_name) {
+    const n = (action_name || "").toLowerCase();
+    if (/\b(accept|approve|submit|confirm|complete|done|pass)\b/.test(n)) return "btn-success";
+    if (/\b(reject|decline|cancel|return|refuse|deny)\b/.test(n)) return "btn-danger";
+    return "btn-default";
+}
+
+function _action_rank(action_name) {
+    const cls = _action_btn_class(action_name);
+    if (cls === "btn-success") return 0;
+    if (cls === "btn-danger")  return 2;
+    return 1;
+}
+
+// Positive actions first, negative last, on screen. (Bulk actions no longer read this order:
+// the server names the action each row's bulk approve / reject presses.)
+function _order_actions(items) {
+    items.forEach((item) => {
+        if (Array.isArray(item.available_actions)) {
+            item.available_actions.sort((a, b) => _action_rank(a) - _action_rank(b));
+        }
+    });
+}
+
+function _days_class(days) {
+    return days > 30 ? "ps-ai-days-critical" : days > 7 ? "ps-ai-days-warn" : "ps-ai-days-ok";
+}
+
+// Plain text out of a fragment of HTML. DOMParser builds an inert document: nothing in it runs
+// and nothing it names is fetched.
+function _text_of(html) {
+    try {
+        return new DOMParser().parseFromString(String(html || ""), "text/html").body.textContent || "";
+    } catch (e) {
+        return String(html || "");
+    }
+}
+
+// The text of a server refusal, for a list of failures. frappe.call with `silent` hands the
+// response over instead of popping a dialog per document.
+function _server_error_text(r) {
+    try {
+        if (r && r._server_messages) {
+            return JSON.parse(r._server_messages)
+                .map((m) => {
+                    try { m = JSON.parse(m); } catch (e) { /* plain string */ }
+                    return _text_of((m && m.message) || m || "");
+                })
+                .filter(Boolean)
+                .join(" ");
+        }
+        if (r && r.exception) return String(r.exception).split(":").slice(-1)[0].trim();
+    } catch (e) { /* fall through */ }
+    return __("Failed");
+}
+
+function _call(method, args, opts) {
+    // a promise that resolves with {ok, message, error}; never pops a dialog
+    return new Promise((resolve) => {
+        frappe.call(Object.assign({
+            method,
+            args,
+            silent: true,
+            callback: (r) => resolve({ ok: true, message: r && r.message }),
+            error: (r) => resolve({ ok: false, error: _server_error_text(r) }),
+        }, opts || {}));
+    });
+}
 
 export class ApprovalInbox {
     constructor(opts) {
         this.wrapper          = opts.wrapper;
         this.data             = null;
-        this.collapsed        = {};
+        this.items            = [];
+        this._ctx             = { has_team: false, colleagues_enabled: false, away: { mine: [], covering: [] } };
         this._search          = "";
         this._filter_doctype  = "";
         this._from_date       = "";
         this._to_date         = "";
-        this._date_sort       = "desc";      // "asc" | "desc"
-        this._active_tab      = "pending";   // "pending" | "sent_back" | "history" | "analytics"
+        this._f               = { category: "", company: "", priority: "", role: "", creator: "", state: "" };
+        this._sort            = { key: "", dir: "desc" };   // "" = the server's order
+        this._active_tab      = "pending";
         this._sent_back_rows  = [];
         this._build_shell();
         this.load();
@@ -79,30 +128,46 @@ export class ApprovalInbox {
                     <div class="ps-ai-toolbar-right">
                         <input  class="form-control ps-ai-search"
                                 type="text"
-                                placeholder="${__("Search documents, creators, states…")}"
+                                placeholder="${__("Search documents, parties, creators…")}"
                                 autocomplete="off" />
                         <select class="form-control ps-ai-dt-filter">
                             <option value="">${__("All Transactions")}</option>
                         </select>
-                        <div class="ps-ai-date-range">
+                        <div class="ps-ai-date-range" title="${__("Document date")}">
                             <input class="form-control ps-ai-from-date" type="date" title="${__("From Date")}" />
                             <span class="ps-ai-date-sep">–</span>
                             <input class="form-control ps-ai-to-date"   type="date" title="${__("To Date")}" />
                         </div>
+                        <button class="btn btn-sm btn-default ps-ai-away-btn" title="${__("Out of office: who covers your approvals")}">
+                            ${frappe.utils.icon("users", "xs")} <span class="ps-ai-away-label">${__("Away")}</span>
+                        </button>
                         <button class="btn btn-sm btn-default ps-ai-refresh-btn">
-                            ${frappe.utils.icon("refresh", "xs")} ${__("Refresh")}
+                            ${frappe.utils.icon("refresh", "xs")} <span class="ps-ai-btn-label">${__("Refresh")}</span>
                         </button>
                     </div>
                 </div>
 
+                <div class="ps-ai-ctx-banner" style="display:none"></div>
+
                 <div class="ps-ai-nav-tabs">
                     <button class="ps-ai-nav-tab active" data-tab="pending">${__("Pending")}</button>
+                    <button class="ps-ai-nav-tab" data-tab="requests"
+                            title="${__("Documents you raised that are still waiting on an approver")}">${__("My Requests")}
+                        <span class="ps-ai-requests-badge" style="display:none"></span></button>
                     <button class="ps-ai-nav-tab" data-tab="sent_back">${__("Sent Back")}
                         <span class="ps-ai-sentback-badge" style="display:none"></span></button>
                     <button class="ps-ai-nav-tab" data-tab="history">${__("History")}</button>
+                    <button class="ps-ai-nav-tab ps-ai-team-tab" data-tab="team" style="display:none"
+                            title="${__("Documents raised by people who report to you")}">${__("My Team")}</button>
                     <button class="ps-ai-nav-tab ps-ai-colleagues-tab" data-tab="colleagues" style="display:none"
                             title="${__("Approvals done by others who hold one of your approver roles")}">${__("Colleagues")}</button>
                     <button class="ps-ai-nav-tab" data-tab="analytics">${__("Analytics")}</button>
+                </div>
+
+                <div class="ps-ai-filter-bar">
+                    ${["category", "company", "priority", "role", "creator", "state"].map((f) =>
+                        `<select class="form-control ps-ai-f" data-f="${f}" style="display:none"></select>`).join("")}
+                    <button class="btn btn-xs btn-default ps-ai-clear-filters" style="display:none">${__("Clear filters")}</button>
                 </div>
 
                 <div class="ps-ai-stats-bar"></div>
@@ -115,6 +180,7 @@ export class ApprovalInbox {
         `);
 
         this.wrapper.find(".ps-ai-refresh-btn").on("click", () => this.load());
+        this.wrapper.find(".ps-ai-away-btn").on("click", () => this._do_away());
 
         this.wrapper.find(".ps-ai-search").on("input", (e) => {
             this._search = $(e.target).val().trim().toLowerCase();
@@ -122,31 +188,36 @@ export class ApprovalInbox {
             // History rows are already loaded, so filter what is on screen rather than refetch
             else if (this._active_tab === "history" || this._active_tab === "colleagues") this._paint_history();
             else if (this._active_tab === "sent_back") this._paint_sent_back();
+            else if (this._active_tab === "requests" || this._active_tab === "team") this._paint_requests();
         });
 
         this.wrapper.find(".ps-ai-dt-filter").on("change", (e) => {
             this._filter_doctype = $(e.target).val();
             if (this._active_tab === "pending") this._apply_filter();
             else if (this._active_tab === "sent_back") this._paint_sent_back();
+            else if (this._active_tab === "requests" || this._active_tab === "team") this._paint_requests();
             // Refetch rather than repaint: the server filters by transaction now, and the row cap
-            // counts documents, so asking it for one type returns that type's whole history
-            // instead of whatever survived a general cap. A dropdown changes rarely, unlike the
-            // search box, so a round trip here costs nothing.
+            // counts documents, so asking it for one type returns that type's whole history.
             else if (this._active_tab === "history" || this._active_tab === "colleagues") this._render_history();
         });
 
-        this.wrapper.find(".ps-ai-from-date").on("change", (e) => {
-            this._from_date = $(e.target).val();
+        const on_date = () => {
             if (this._active_tab === "pending") this._apply_filter();
             else if (this._active_tab === "history" || this._active_tab === "colleagues") this._render_history();
             else if (this._active_tab === "sent_back") this._render_sent_back();
-        });
+            else if (this._active_tab === "requests" || this._active_tab === "team") this._paint_requests();
+        };
+        this.wrapper.find(".ps-ai-from-date").on("change", (e) => { this._from_date = $(e.target).val(); on_date(); });
+        this.wrapper.find(".ps-ai-to-date").on("change", (e) => { this._to_date = $(e.target).val(); on_date(); });
 
-        this.wrapper.find(".ps-ai-to-date").on("change", (e) => {
-            this._to_date = $(e.target).val();
-            if (this._active_tab === "pending") this._apply_filter();
-            else if (this._active_tab === "history" || this._active_tab === "colleagues") this._render_history();
-            else if (this._active_tab === "sent_back") this._render_sent_back();
+        this.wrapper.find(".ps-ai-f").on("change", (e) => {
+            this._f[$(e.target).data("f")] = $(e.target).val();
+            this._apply_filter();
+        });
+        this.wrapper.find(".ps-ai-clear-filters").on("click", () => {
+            Object.keys(this._f).forEach((k) => { this._f[k] = ""; });
+            this.wrapper.find(".ps-ai-f").val("");
+            this._apply_filter();
         });
 
         this.wrapper.find(".ps-ai-nav-tab").on("click", (e) => {
@@ -159,41 +230,45 @@ export class ApprovalInbox {
     }
 
     _switch_tab(tab) {
-        // History uses these controls as much as Pending does — the dates decide which actions
-        // are fetched and the transaction type is now applied by the server. Hiding the row while
-        // still honouring its values is what made History look arbitrarily narrowed: a type picked
-        // on Pending carried over with no visible control to explain it, and the tab could only
-        // report "N of M match the filters" without showing the filters.
+        // History uses these controls as much as Pending does. Hiding the row while still honouring
+        // its values is what made History look arbitrarily narrowed.
         const $search_row = this.wrapper.find(".ps-ai-search, .ps-ai-dt-filter, .ps-ai-date-range");
-        $search_row.toggle(tab === "pending" || tab === "history" || tab === "sent_back" || tab === "colleagues");
+        $search_row.toggle(tab !== "analytics");
         this.wrapper.find(".ps-ai-stats-bar").toggle(tab === "pending");
+        this.wrapper.find(".ps-ai-filter-bar").toggle(tab === "pending");
 
-        if (tab === "pending") {
-            this._render();
-        } else if (tab === "sent_back") {
-            this._render_sent_back();
-        } else if (tab === "history" || tab === "colleagues") {
-            this._render_history();
-        } else if (tab === "analytics") {
-            this._render_analytics();
-        }
+        if (tab === "pending") this._render();
+        else if (tab === "requests") this._render_requests("mine");
+        else if (tab === "team") this._render_requests("team");
+        else if (tab === "sent_back") this._render_sent_back();
+        else if (tab === "history" || tab === "colleagues") this._render_history();
+        else if (tab === "analytics") this._render_analytics();
     }
 
     // ── Data load ─────────────────────────────────────────────────────────────
 
     load() {
         const $body = this.wrapper.find(".ps-ai-body");
-        $body.html(`<div class="ps-loading">${__("Loading…")}</div>`);
-        this.wrapper.find(".ps-ai-stats-bar").empty();
+        if (this._active_tab === "pending") {
+            $body.html(`<div class="ps-loading">${__("Loading…")}</div>`);
+            this.wrapper.find(".ps-ai-stats-bar").empty();
+        }
 
         frappe.call({
-            method: "permission_manager.permission_manager.api.approvals.get_my_pending_approvals",
+            method: API + "approvals.get_my_pending_approvals",
             callback: (r) => {
                 this.data = r.message || { groups: [], total: 0 };
-                _order_actions(this.data);   // Accept before Reject, everywhere
+                // one flat list; the heading each row used to sit under is now a filter
+                this.items = [];
+                (this.data.groups || []).forEach((g) => (g.items || []).forEach((item) => {
+                    item.category = item.category || g.label;
+                    this.items.push(item);
+                }));
+                _order_actions(this.items);
+                this._by_name = new Map(this.items.map((i) => [i.name, i]));
                 this._switch_tab(this._active_tab);
                 this._refresh_sent_back_badge();
-                this._refresh_colleagues_tab();
+                this._refresh_requests_badge();
             },
             error: () => {
                 $body.html(`
@@ -204,36 +279,76 @@ export class ApprovalInbox {
                 `);
             },
         });
+        this._load_context();
+    }
+
+    _load_context() {
+        frappe.call({
+            method: API + "approval_requests.inbox_context",
+            callback: (r) => {
+                this._ctx = r.message || this._ctx;
+                this.wrapper.find(".ps-ai-team-tab").toggle(!!this._ctx.has_team);
+                this.wrapper.find(".ps-ai-colleagues-tab").toggle(!!this._ctx.colleagues_enabled);
+                if ((!this._ctx.colleagues_enabled && this._active_tab === "colleagues")
+                    || (!this._ctx.has_team && this._active_tab === "team")) {
+                    this.wrapper.find('.ps-ai-nav-tab[data-tab="pending"]').trigger("click");
+                }
+                this._paint_context_banner();
+            },
+        });
+    }
+
+    _paint_context_banner() {
+        const away = (this._ctx.away && this._ctx.away.mine) || [];
+        const covering = (this._ctx.away && this._ctx.away.covering) || [];
+        const running = away.find((a) => a.running);
+        const parts = [];
+        if (running) {
+            parts.push(`<span class="ps-ai-ctx-away">${frappe.utils.icon("users", "xs")} ${
+                __("You are away until {0}. {1} is covering your approvals.",
+                   [esc(frappe.datetime.str_to_user(running.to_date)), esc(running.substitute_name)])}</span>`);
+        } else if (away.length) {
+            parts.push(`<span class="ps-ai-ctx-away">${
+                __("Away from {0} to {1}; {2} will cover.",
+                   [esc(frappe.datetime.str_to_user(away[0].from_date)), esc(frappe.datetime.str_to_user(away[0].to_date)),
+                    esc(away[0].substitute_name)])}</span>`);
+        }
+        if (covering.length) {
+            parts.push(`<span class="ps-ai-ctx-cover">${
+                __("You are covering for {0}.", [covering.map((c) =>
+                    `${esc(c.original_name)} (${__("until {0}", [esc(frappe.datetime.str_to_user(c.to_date))])})`).join(", ")])}</span>`);
+        }
+        this.wrapper.find(".ps-ai-away-label").text(running ? __("Away: on") : __("Away"));
+        this.wrapper.find(".ps-ai-away-btn").toggleClass("btn-warning", !!running).toggleClass("btn-default", !running);
+        this.wrapper.find(".ps-ai-ctx-banner").html(parts.join(" ")).toggle(parts.length > 0);
     }
 
     // ── Pending tab ───────────────────────────────────────────────────────────
 
     _render() {
-        const d     = this.data;
         const $body = this.wrapper.find(".ps-ai-body");
+        if (!this.data) return;
+        const items = this.items;
 
-        // Total badge
-        this.wrapper.find(".ps-ai-total-badge")
-            .text(d.total || "").toggle(!!d.total);
+        this.wrapper.find(".ps-ai-total-badge").text(items.length || "").toggle(!!items.length);
 
-        // Populate doctype filter
         // One option per transaction as a human reads it, so a credit note is offered as
-        // "Sales Return" and picking it leaves the sales behind. The value carries the doctype
-        // with it — "Sales Return" alone could not tell the server which table to look in.
+        // "Sales Return" and picking it leaves the sales behind.
         const $dt_sel = this.wrapper.find(".ps-ai-dt-filter");
+        const keep = this._filter_doctype;
         const options = new Map();
-        d.groups.flatMap((g) => g.items).forEach((i) => {
-            options.set(i.transaction_filter || i.doctype, i.transaction || i.doctype);
-        });
+        items.forEach((i) => options.set(i.transaction_filter || i.doctype, i.transaction || i.doctype));
         $dt_sel.html(`<option value="">${__("All Transactions")}</option>`);
         [...options.entries()]
             .sort((a, b) => a[1].localeCompare(b[1]))
-            .forEach(([value, label]) =>
-                $dt_sel.append(`<option value="${esc(value)}">${esc(label)}</option>`));
+            .forEach(([value, label]) => $dt_sel.append(`<option value="${esc(value)}">${esc(label)}</option>`));
+        if (keep && options.has(keep)) $dt_sel.val(keep);
+        else this._filter_doctype = "";
 
+        this._render_filter_bar();
         this._render_stats_bar();
 
-        if (!d.total) {
+        if (!items.length) {
             $body.html(`
                 <div class="ps-ai-empty">
                     ${frappe.utils.icon("tick-circle", "xl")}
@@ -244,170 +359,183 @@ export class ApprovalInbox {
             return;
         }
 
-        $body.empty();
-        d.groups.forEach((group) => this._render_group($body, group));
-        if (this._search || this._filter_doctype) this._apply_filter();
+        this._show_company = new Set(items.map((i) => i.company).filter(Boolean)).size > 1;
+        const sort_icon = (key) => this._sort.key === key ? (this._sort.dir === "asc" ? " ↑" : " ↓") : "";
+        const th = (key, label, cls) =>
+            `<th class="${cls || ""} ps-ai-col-sortable" data-sort="${key}">${label}<span class="ps-ai-sort-icon">${sort_icon(key)}</span></th>`;
+
+        $body.html(`
+            <div class="ps-ai-bulk-bar">
+                <label class="ps-ai-sel-all-label">
+                    <input type="checkbox" class="ps-ai-chk-all" />
+                    <span>${__("Select all shown")}</span>
+                </label>
+                <span class="ps-ai-sel-count text-muted"></span>
+                <button class="btn btn-xs btn-success ps-ai-bulk-btn" style="display:none">✓ ${__("Approve selected")}</button>
+                <button class="btn btn-xs btn-danger ps-ai-bulk-reject-btn" style="display:none">✗ ${__("Reject selected")}</button>
+                <button class="btn btn-xs btn-default ps-ai-bulk-fwd-btn" style="display:none">⇢ ${__("Forward selected")}</button>
+                <span class="ps-ai-shown-note text-muted"></span>
+            </div>
+            <div class="ps-ai-table-wrap">
+                <table class="ps-matrix-table ps-ai-table ps-ai-pending-table">
+                    <thead><tr>
+                        <th class="ps-ai-col-chk"></th>
+                        ${th("waiting", __("Waiting"), "ps-ai-col-date")}
+                        ${th("priority", __("Priority"), "ps-ai-col-pri")}
+                        ${th("transaction", __("Transaction"), "ps-ai-col-trans")}
+                        ${th("docname", __("#"), "ps-ai-col-num")}
+                        ${th("party", __("Party"), "ps-ai-col-party")}
+                        ${th("amount", __("Amount"), "ps-ai-col-amount")}
+                        ${this._show_company ? th("company", __("Company"), "ps-ai-col-company") : ""}
+                        ${th("state", __("Approval"), "ps-ai-col-state")}
+                        <th class="ps-ai-col-holder">${__("With")}</th>
+                        ${th("creator", __("Creator"), "ps-ai-col-creator")}
+                        <th class="ps-ai-col-actions">${__("Actions")}</th>
+                    </tr></thead>
+                    <tbody class="ps-ai-tbody"></tbody>
+                </table>
+            </div>
+        `);
+
+        const $tbody = $body.find(".ps-ai-tbody");
+        this._sorted_items().forEach((item) => this._render_row($tbody, item));
+
+        $body.find(".ps-ai-col-sortable").on("click", (e) => {
+            const key = $(e.currentTarget).data("sort");
+            if (this._sort.key === key) this._sort.dir = this._sort.dir === "asc" ? "desc" : "asc";
+            else this._sort = { key, dir: key === "waiting" || key === "amount" ? "desc" : "asc" };
+            this._render();
+        });
+
+        // Select all: only the rows on screen. It used to tick every row of the group, filtered
+        // out or not, and a bulk approve then decided documents nobody had looked at.
+        $body.find(".ps-ai-chk-all").on("change", (e) => {
+            const checked = $(e.target).is(":checked");
+            $tbody.find("tr.ps-ai-row:visible .ps-ai-row-chk:not(:disabled)").prop("checked", checked);
+            this._update_selection();
+        });
+        $tbody.on("change", ".ps-ai-row-chk", () => this._update_selection());
+
+        $body.find(".ps-ai-bulk-btn").on("click", () => this._bulk_action("approve"));
+        $body.find(".ps-ai-bulk-reject-btn").on("click", () => this._bulk_action("reject"));
+        $body.find(".ps-ai-bulk-fwd-btn").on("click", () => this._bulk_forward());
+
+        this._apply_filter();
+    }
+
+    _sorted_items() {
+        const items = [...this.items];
+        const { key, dir } = this._sort;
+        if (!key) return items;   // the server's order: priority, then longest on my desk
+        const val = (i) => {
+            switch (key) {
+                case "waiting":     return i.waiting_days ?? i.days ?? 0;
+                case "priority":    return PRIORITY_WEIGHT[i.priority] ?? 3;
+                case "transaction": return (i.transaction || i.doctype || "").toLowerCase();
+                case "docname":     return (i.docname || "").toLowerCase();
+                case "party":       return (i.party || "").toLowerCase();
+                case "amount":      return Number(i.amount) || 0;
+                case "company":     return (i.company || "").toLowerCase();
+                case "state":       return (i.state || "").toLowerCase();
+                case "creator":     return (i.creator || "").toLowerCase();
+                default:            return 0;
+            }
+        };
+        items.sort((a, b) => {
+            const x = val(a), y = val(b);
+            const cmp = typeof x === "number" ? x - y : String(x).localeCompare(String(y));
+            return dir === "asc" ? cmp : -cmp;
+        });
+        return items;
+    }
+
+    _render_filter_bar() {
+        const labels = {
+            category: __("All categories"), company: __("All companies"), priority: __("All priorities"),
+            role: __("Any role"), creator: __("Anyone"), state: __("Any state"),
+        };
+        const value_of = {
+            category: (i) => i.category, company: (i) => i.company, priority: (i) => i.priority,
+            role: (i) => i.role_id, creator: (i) => i.creator, state: (i) => i.state,
+        };
+        let shown = 0;
+        Object.keys(labels).forEach((f) => {
+            const values = [...new Set(this.items.map(value_of[f]).filter(Boolean))];
+            if (f === "category") values.sort((a, b) => CATEGORY_LABELS.indexOf(a) - CATEGORY_LABELS.indexOf(b));
+            else if (f === "priority") values.sort((a, b) => (PRIORITY_WEIGHT[a] ?? 3) - (PRIORITY_WEIGHT[b] ?? 3));
+            else values.sort((a, b) => String(a).localeCompare(String(b)));
+            const $sel = this.wrapper.find(`.ps-ai-f[data-f="${f}"]`);
+            if (this._f[f] && !values.includes(this._f[f])) this._f[f] = "";
+            $sel.html(`<option value="">${labels[f]}</option>` +
+                values.map((v) => `<option value="${esc(v)}">${esc(__(v))}</option>`).join(""));
+            $sel.val(this._f[f]);
+            // a filter with one value narrows nothing
+            const show = values.length > 1;
+            $sel.toggle(show);
+            if (show) shown++;
+        });
+        this.wrapper.find(".ps-ai-filter-bar").toggle(shown > 0 && this._active_tab === "pending");
     }
 
     _render_stats_bar() {
-        const d = this.data;
-        if (!d.total) return;
-
-        const overdue  = d.groups.flatMap((g) => g.items).filter((i) => i.days > 30).length;
-        const high_pri = d.groups.flatMap((g) => g.items)
-            .filter((i) => ["High","Urgent","Critical"].includes(i.priority)).length;
-        const cats = d.groups.map((g) =>
-            `<span class="ps-ai-stat-cat">${esc(__(g.label))}: <strong>${g.items.length}</strong></span>`
+        const items = this.items;
+        if (!items.length) {
+            this.wrapper.find(".ps-ai-stats-bar").empty();
+            return;
+        }
+        const overdue  = items.filter((i) => (i.waiting_days ?? i.days) > 30).length;
+        const high_pri = items.filter((i) => ["High", "Urgent", "Critical"].includes(i.priority)).length;
+        const counts = {};
+        items.forEach((i) => { counts[i.category] = (counts[i.category] || 0) + 1; });
+        const cats = CATEGORY_LABELS.filter((c) => counts[c]).map((c) =>
+            `<span class="ps-ai-stat-cat" data-cat="${esc(c)}" role="button" title="${__("Show only these")}">${esc(__(c))}: <strong>${counts[c]}</strong></span>`
         ).join("");
 
         this.wrapper.find(".ps-ai-stats-bar").html(`
             <div class="ps-ai-stats">
                 ${cats}
                 ${high_pri ? `<span class="ps-ai-stat-alert">🔴 ${high_pri} ${__("high priority")}</span>` : ""}
-                ${overdue  ? `<span class="ps-ai-stat-overdue">⚠️ ${overdue} ${__("overdue (>30 days)")}</span>` : ""}
+                ${overdue  ? `<span class="ps-ai-stat-overdue" title="${__("Waiting with you for more than 30 days")}">⚠️ ${overdue} ${__("waiting over 30 days")}</span>` : ""}
             </div>
         `);
-    }
-
-    // ── Group section ─────────────────────────────────────────────────────────
-
-    _render_group($body, group) {
-        const label      = group.label;
-        const meta       = CATEGORY_META[label] || { color: "", icon: "list" };
-        const is_collapsed = !!this.collapsed[label];
-        const cat_key    = label.replace(/\s+/g, "_").toLowerCase();
-
-        const $grp = $(`
-            <div class="ps-ai-group" data-category="${esc(cat_key)}">
-
-                <div class="ps-ai-grp-hdr ${esc(meta.color)}">
-                    <span class="ps-ai-grp-toggle">${is_collapsed ? "▶" : "▼"}</span>
-                    <span class="ps-ai-grp-icon">${frappe.utils.icon(meta.icon, "xs")}</span>
-                    <strong class="ps-ai-grp-label">${esc(__(label))}</strong>
-                    <span class="ps-ai-grp-count">${group.items.length}</span>
-
-                    <div class="ps-ai-bulk-bar" ${is_collapsed ? 'style="display:none"' : ""}>
-                        <label class="ps-ai-sel-all-label">
-                            <input type="checkbox" class="ps-ai-chk-all" />
-                            <span>${__("Select all")}</span>
-                        </label>
-                        <button class="btn btn-xs btn-success ps-ai-bulk-btn" style="display:none">
-                            ✓ ${__("Bulk approve checked")}
-                        </button>
-                        <button class="btn btn-xs btn-danger ps-ai-bulk-reject-btn" style="display:none">
-                            ✗ ${__("Bulk reject checked")}
-                        </button>
-                    </div>
-                </div>
-
-                <div class="ps-ai-grp-body" ${is_collapsed ? 'style="display:none"' : ""}>
-                    <div class="ps-ai-table-wrap">
-                        <table class="ps-matrix-table ps-ai-table">
-                            <thead><tr>
-                                <th class="ps-ai-col-chk"></th>
-                                <th class="ps-ai-col-date ps-ai-col-sortable" data-sort="date">
-                                    ${__("Date")} <span class="ps-ai-sort-icon">${this._date_sort === "asc" ? "↑" : "↓"}</span>
-                                </th>
-                                <th class="ps-ai-col-pri">${__("Priority")}</th>
-                                <th class="ps-ai-col-trans">${__("Transaction")}</th>
-                                <th class="ps-ai-col-num">${__("#")}</th>
-                                <th class="ps-ai-col-role">${__("Role")}</th>
-                                <th class="ps-ai-col-holder">${__("With")}</th>
-                                <th class="ps-ai-col-state">${__("Approval")}</th>
-                                <th class="ps-ai-col-days">${__("Days")}</th>
-                                <th class="ps-ai-col-creator">${__("Creator")}</th>
-                                <th class="ps-ai-col-actions">${__("Actions")}</th>
-                            </tr></thead>
-                            <tbody class="ps-ai-tbody"></tbody>
-                        </table>
-                    </div>
-                </div>
-
-            </div>
-        `);
-
-        const $tbody    = $grp.find(".ps-ai-tbody");
-        const $bulk_bar = $grp.find(".ps-ai-bulk-bar");
-        const $bulk_btn = $grp.find(".ps-ai-bulk-btn");
-        const $bulk_rej = $grp.find(".ps-ai-bulk-reject-btn");
-
-        // Sort items by date
-        const sorted = [...group.items].sort((a, b) => {
-            const cmp = (a.creation_iso || "").localeCompare(b.creation_iso || "");
-            return this._date_sort === "asc" ? cmp : -cmp;
+        this.wrapper.find(".ps-ai-stat-cat").on("click", (e) => {
+            const cat = $(e.currentTarget).data("cat");
+            this._f.category = this._f.category === cat ? "" : cat;
+            this.wrapper.find('.ps-ai-f[data-f="category"]').val(this._f.category);
+            this._apply_filter();
         });
-        sorted.forEach((item) => this._render_row($tbody, item));
-
-        // Date column sort click
-        $grp.find(".ps-ai-col-sortable").on("click", () => {
-            this._date_sort = this._date_sort === "asc" ? "desc" : "asc";
-            this._render();
-        });
-
-        // Collapse toggle
-        $grp.find(".ps-ai-grp-hdr").on("click", (e) => {
-            if ($(e.target).closest("input, button, label, a").length) return;
-            const $panel  = $grp.find(".ps-ai-grp-body");
-            const now_vis = $panel.is(":visible");
-            this.collapsed[label] = now_vis;
-            $panel.toggle(!now_vis);
-            $bulk_bar.toggle(!now_vis);
-            $grp.find(".ps-ai-grp-toggle").text(now_vis ? "▶" : "▼");
-        });
-
-        // Select-all
-        $grp.find(".ps-ai-chk-all").on("change", function () {
-            const checked = $(this).is(":checked");
-            $tbody.find(".ps-ai-row-chk:not(:disabled)").prop("checked", checked);
-            const any = $tbody.find(".ps-ai-row-chk:checked").length > 0;
-            $bulk_btn.toggle(any);
-            $bulk_rej.toggle(any);
-        });
-        $tbody.on("change", ".ps-ai-row-chk", () => {
-            const any = $tbody.find(".ps-ai-row-chk:checked").length > 0;
-            $bulk_btn.toggle(any);
-            $bulk_rej.toggle(any);
-        });
-
-        // Bulk actions
-        $bulk_btn.on("click", () =>
-            this._bulk_action($tbody.find(".ps-ai-row-chk:checked").closest("tr"), group.items, 0));
-        $bulk_rej.on("click", () =>
-            this._bulk_action($tbody.find(".ps-ai-row-chk:checked").closest("tr"), group.items, 1));
-
-        $body.append($grp);
     }
 
     // ── Individual row with inline preview ────────────────────────────────────
 
     _render_row($tbody, item) {
         const pri_class  = PRIORITY_CLASS[item.priority] || "ps-ai-pri-low";
-        const days_class = item.days > 30 ? "ps-ai-days-critical"
-                         : item.days > 7  ? "ps-ai-days-warn"
-                         : "ps-ai-days-ok";
-        const row_class  = item.days > 30 ? "ps-ai-row ps-ai-row-overdue" : "ps-ai-row";
-
-        // `transaction` is what the row is headed — "Sales Return" where the document is a
-        // credit note. The doctype is searched too, so a person who types "sales invoice"
-        // still finds the return that is one.
-        const search_val = [item.transaction, item.doctype, item.docname, item.creator,
-                            item.role_id, item.state]
-            .filter(Boolean).join(" ").toLowerCase();
+        const waiting    = item.waiting_days ?? item.days ?? 0;
+        const row_class  = waiting > 30 ? "ps-ai-row ps-ai-row-overdue" : "ps-ai-row";
+        const meta_all   = item.action_meta || {};
 
         let act_html = "";
         // An ad-hoc approver who was forwarded to with "return to me" gives input only — the
-        // server sends the document back to the forwarder instead of advancing it, so showing
-        // Approve/Reject here would promise something the engine refuses to do.
+        // server sends the document back to the forwarder instead of advancing it.
         const input_only = !!(item.is_adhoc && item.return_to_originator);
+        let own_doc = false;
         if (!input_only) {
             (item.available_actions || []).forEach((act_name) => {
+                const meta = meta_all[act_name] || {};
+                // the engine refuses this step to the person who raised the document
+                if (meta.self_blocked) { own_doc = true; return; }
                 const cls = _action_btn_class(act_name);
-                act_html += `<button class="btn btn-xs ${cls} ps-ai-act-btn"
+                const locked = !!meta.attachment_missing;
+                act_html += `<button class="btn btn-xs ${cls} ps-ai-act-btn${locked ? " ps-ai-act-locked" : ""}"
                     data-action="${esc(act_name)}"
-                    data-doctype="${esc(item.doctype)}"
-                    data-docname="${esc(item.docname)}"
-                    title="${esc(act_name)}">${esc(act_name)}</button>`;
+                    ${locked ? "disabled" : ""}
+                    title="${esc(locked ? __("Attach a supporting file to the document first") : act_name)}">${
+                    locked ? "🔒 " : ""}${esc(act_name)}</button>`;
             });
+        }
+        if (own_doc) {
+            act_html += `<span class="ps-ai-own-badge" title="${
+                __("You raised this document; this step has to be taken by somebody else")}">${__("Your document")}</span>`;
         }
         if (!act_html && !input_only && !item.is_waiting) {
             act_html = `<span class="ps-ai-no-action text-muted">${__("No action")}</span>`;
@@ -418,73 +546,64 @@ export class ApprovalInbox {
                 __("Forwarded — waiting on {0}", [item.waiting_with || __("another approver")])
             }">${__("Waiting")}${item.waiting_with ? ": " + esc(item.waiting_with) : ""}</span>`;
         }
-        // A leave on the employee approval chain has no PM Workflow Action to hand on: its own
-        // "Approve & Forward" is the way up, so there is nothing for the ad-hoc buttons to act on.
+        const can_forward = !item.ladder && !item.is_adhoc && !item.is_waiting;
         if (item.ladder) {
-            // intentionally none
-        } else if (!item.is_adhoc && !item.is_waiting) {
-            // Forward button — only for non-adhoc actions (can't forward an already-forwarded ad-hoc)
+            // a leave on the employee approval chain has no PM Workflow Action to hand on
+        } else if (can_forward) {
             act_html += `<button class="btn btn-xs btn-default ps-ai-fwd-btn"
-                data-name="${esc(item.name)}"
-                data-docname="${esc(item.docname)}"
-                title="${__("Forward to another approver")}">⇢</button>`;
-        } else {
+                title="${__("Forward to another approver")}">⇢<span class="ps-ai-btn-label"> ${__("Forward")}</span></button>`;
+        } else if (item.is_adhoc) {
             act_html += `<span class="ps-ai-adhoc-badge" title="${__("Ad-hoc approval — forwarded to you")}">${__("Ad-hoc")}</span>`;
             if (item.return_to_originator) {
                 act_html += `<button class="btn btn-xs btn-default ps-ai-return-btn"
-                    data-name="${esc(item.name)}"
-                    data-docname="${esc(item.docname)}"
-                    title="${__("Return to the original approver with your input (no advance)")}">↩</button>`;
+                    title="${__("Return to the original approver with your input (no advance)")}">↩<span class="ps-ai-btn-label"> ${__("Return")}</span></button>`;
             }
         }
         act_html += `<a href="${esc(item.doc_url)}" target="_blank"
-            class="btn btn-xs btn-default ps-ai-open-btn" title="${__("Open document")}">→</a>`;
+            class="btn btn-xs btn-default ps-ai-open-btn" title="${__("Open document")}">→<span class="ps-ai-btn-label"> ${__("Open")}</span></a>`;
 
-        const COL_COUNT = 11;
+        const selectable = !!(item.bulk_approve || item.bulk_reject || can_forward);
+        const col_count = this._show_company ? 12 : 11;
+        const doc_age = (item.doc_days ?? waiting) > waiting
+            ? `<div class="ps-ai-sub text-muted" title="${__("Raised {0}", [esc(item.date)])}">${__("doc {0}d", [item.doc_days])}</div>` : "";
 
         const $row = $(`
-            <tr class="${row_class}"
-                data-name="${esc(item.name)}"
-                data-doctype="${esc(item.doctype)}"
-                data-transaction="${esc(item.transaction_filter || item.doctype)}"
-                data-docname="${esc(item.docname)}"
-                data-search="${esc(search_val)}"
-                data-creation="${esc(item.creation_iso || '')}">
+            <tr class="${row_class}" data-name="${esc(item.name)}">
                 <td class="ps-ai-col-chk">
-                    <input type="checkbox" class="ps-ai-row-chk" />
+                    <input type="checkbox" class="ps-ai-row-chk" ${selectable ? "" : "disabled"} />
                 </td>
-                <td class="ps-ai-col-date ps-ai-preview-trigger" title="${__("Click to preview")}" style="cursor:pointer">
-                    ${esc(item.date)}
+                <td class="ps-ai-col-date ps-ai-preview-trigger" data-label="${__("Waiting")}"
+                    title="${__("With you since {0}. Click to preview.", [esc(item.waiting_since || item.date)])}" style="cursor:pointer">
+                    <span class="ps-ai-days-badge ${_days_class(waiting)}">${waiting}d</span>
                     <span class="ps-ai-expand-icon">▸</span>
+                    ${doc_age}
                 </td>
-                <td class="ps-ai-col-pri">
-                    <span class="ps-ai-pri-badge ${pri_class}">${esc(item.priority)}</span>
+                <td class="ps-ai-col-pri" data-label="${__("Priority")}">
+                    <span class="ps-ai-pri-badge ${pri_class}">${esc(__(item.priority))}</span>
                 </td>
-                <td class="ps-ai-col-trans" title="${esc(item.doctype)}">${esc(item.transaction || item.doctype)}</td>
-                <td class="ps-ai-col-num">
-                    <a class="ps-ai-doc-link" href="${esc(item.doc_url)}" target="_blank">
-                        ${esc(item.docname)}
-                    </a>
+                <td class="ps-ai-col-trans" data-label="${__("Transaction")}" title="${esc(item.doctype)}">${esc(item.transaction || item.doctype)}</td>
+                <td class="ps-ai-col-num" data-label="${__("#")}">
+                    <a class="ps-ai-doc-link" href="${esc(item.doc_url)}" target="_blank">${esc(item.docname)}</a>
+                    ${item.covering_for ? `<div class="ps-ai-sub ps-ai-cover-note">${__("covering for {0}", [esc(item.covering_for)])}</div>` : ""}
                 </td>
-                <td class="ps-ai-col-role">${esc(item.role_id)}</td>
-                <td class="ps-ai-col-holder">
+                <td class="ps-ai-col-party" data-label="${__("Party")}">${esc(item.party || "")}</td>
+                <td class="ps-ai-col-amount" data-label="${__("Amount")}">${esc(item.amount_display || "")}</td>
+                ${this._show_company ? `<td class="ps-ai-col-company" data-label="${__("Company")}">${esc(item.company || "")}</td>` : ""}
+                <td class="ps-ai-col-state" data-label="${__("Approval")}">
+                    <span class="ps-ai-state-badge">${esc(item.state)}</span>
+                </td>
+                <td class="ps-ai-col-holder" data-label="${__("With")}">
                     ${item.holder
                         ? `<span class="ps-ai-holder-name">${esc(item.holder)}</span>`
                         : item.role_id && item.role_id !== "Direct"
                             ? `<span class="text-muted ps-ai-holder-role">${esc(item.role_id)}</span>`
                             : `<span class="text-muted">—</span>`}
                 </td>
-                <td class="ps-ai-col-state">
-                    <span class="ps-ai-state-badge">${esc(item.state)}</span>
-                </td>
-                <td class="ps-ai-col-days">
-                    <span class="ps-ai-days-badge ${days_class}">${item.days}</span>
-                </td>
-                <td class="ps-ai-col-creator">${esc(item.creator)}</td>
+                <td class="ps-ai-col-creator" data-label="${__("Creator")}">${esc(item.creator)}</td>
                 <td class="ps-ai-col-actions">${act_html}</td>
             </tr>
-            <tr class="ps-ai-preview-row" style="display:none">
-                <td colspan="${COL_COUNT}" class="ps-ai-preview-cell">
+            <tr class="ps-ai-preview-row" data-name="${esc(item.name)}" style="display:none">
+                <td colspan="${col_count}" class="ps-ai-preview-cell">
                     <div class="ps-ai-preview-body">
                         <span class="text-muted">${__("Loading…")}</span>
                     </div>
@@ -492,57 +611,67 @@ export class ApprovalInbox {
             </tr>
         `);
 
-        // Inline preview toggle
-        $row.filter(".ps-ai-row").find(".ps-ai-preview-trigger").on("click", () => {
+        const $main = $row.filter(".ps-ai-row");
+        $main.find(".ps-ai-preview-trigger").on("click", () => {
             const $preview_row  = $row.filter(".ps-ai-preview-row");
             const $preview_body = $preview_row.find(".ps-ai-preview-body");
             if ($preview_row.is(":visible")) {
                 $preview_row.hide();
-                $row.filter(".ps-ai-row").find(".ps-ai-expand-icon").text("▸");
+                $main.find(".ps-ai-expand-icon").text("▸");
                 return;
             }
             $preview_row.show();
-            $row.filter(".ps-ai-row").find(".ps-ai-expand-icon").text("▾");
+            $main.find(".ps-ai-expand-icon").text("▾");
             if ($preview_body.data("loaded")) return;
             $preview_body.data("loaded", true);
-            // Separate boxes on purpose: _load_preview replaces the whole of whatever it is
-            // given, so sharing one container meant whichever call answered last erased the
-            // other. The chain rendered, then vanished when the field preview landed.
-            $preview_body.html(
-                '<div class="ps-ai-life"></div><div class="ps-ai-fields"></div>'
-            );
+            // Separate boxes on purpose: each loader replaces the whole of what it is given.
+            $preview_body.html('<div class="ps-ai-life"></div><div class="ps-ai-fields"></div><div class="ps-ai-extra"></div>');
             this._load_lifecycle($preview_body.find(".ps-ai-life"), item);
             this._load_preview($preview_body.find(".ps-ai-fields"), item.doctype, item.docname);
+            this._load_preview_extra($preview_body.find(".ps-ai-extra"), item.doctype, item.docname);
         });
 
-        $row.filter(".ps-ai-row").find(".ps-ai-act-btn").on("click", (e) => {
-            const $btn = $(e.currentTarget);
-            this._do_action($btn.data("doctype"), $btn.data("docname"), $btn.data("action"));
-        });
-
-        $row.filter(".ps-ai-row").find(".ps-ai-fwd-btn").on("click", (e) => {
-            const $btn = $(e.currentTarget);
-            this._do_forward($btn.data("name"), $btn.data("docname"));
-        });
-
-        $row.filter(".ps-ai-row").find(".ps-ai-return-btn").on("click", (e) => {
-            const $btn = $(e.currentTarget);
-            this._do_return($btn.data("name"), $btn.data("docname"));
-        });
+        $main.find(".ps-ai-act-btn").on("click", (e) => this._do_action(item, $(e.currentTarget).data("action")));
+        $main.find(".ps-ai-fwd-btn").on("click", () => this._do_forward([item]));
+        $main.find(".ps-ai-return-btn").on("click", () => this._do_return(item.name, item.docname));
 
         $tbody.append($row);
     }
 
+    // A row somebody else just handled (realtime): take it off the list without reloading the
+    // rest, so a half-made selection survives. Only rows at a stage that closed go: a user who
+    // holds the next stage too keeps the row the document has just arrived at.
+    drop_handled(doctype, docname, by, states) {
+        const closed = Array.isArray(states) && states.length ? new Set(states) : null;
+        const gone = this.items.filter((i) => i.doctype === doctype && i.docname === docname
+            && (!closed || closed.has(i.state)));
+        if (!gone.length) return;
+        const gone_names = new Set(gone.map((i) => i.name));
+        this.items = this.items.filter((i) => !gone_names.has(i.name));
+        gone.forEach((i) => {
+            if (this._by_name) this._by_name.delete(i.name);
+            this.wrapper.find("tr").filter((_, tr) => $(tr).attr("data-name") === i.name).remove();
+        });
+        if (by) {
+            frappe.show_alert({ message: __("{0} was handled by {1}", [esc(docname), esc(by)]), indicator: "blue" }, 6);
+        }
+        if (this._active_tab === "pending") {
+            if (!this.items.length) this._render();
+            else {
+                this._render_stats_bar();
+                this._apply_filter({ keep_selection: true });
+            }
+        }
+    }
+
     // ── Approval chain ────────────────────────────────────────────────────────
-    // Drawn per document, not per workflow: these chains fork on the document itself, so
-    // showing every state of the workflow would promise phases this one will never reach.
+    // Drawn per document, not per workflow: these chains fork on the document itself.
     _load_lifecycle($life, item, opts) {
         opts = opts || {};
-        $life.html(`<div class="ps-ai-life-loading text-muted">${
-            __("Loading approval chain…")}</div>`);
+        $life.html(`<div class="ps-ai-life-loading text-muted">${__("Loading approval chain…")}</div>`);
 
         frappe.call({
-            method: "permission_manager.permission_manager.api.approvals.get_document_lifecycle",
+            method: API + "approvals.get_document_lifecycle",
             args: { doctype: item.doctype, docname: item.docname },
             callback: (r) => {
                 const d = (r && r.message) || {};
@@ -591,13 +720,9 @@ export class ApprovalInbox {
                         </div>`;
                 }
 
-                // Who actually acted, in order. The chain can only show one name per step;
-                // this is the record, and on History it is the point of expanding at all.
                 let trail = "";
                 const events = d.events || [];
                 if (events.length) {
-                    // "from → to", not a bare state: the state alone read as though it were
-                    // what the person did, which credited rejections to whoever resent them.
                     const lines = events.map((ev) => `
                         <div class="ps-ai-ev">
                             <span class="ps-ai-ev-dot">✓</span>
@@ -646,38 +771,36 @@ export class ApprovalInbox {
                 const meta = frappe.get_meta(doctype);
                 if (!meta) {
                     frappe.model.with_doctype(doctype, () => this._load_preview($container, doctype, docname));
-                    $container.data("loaded", false);
                     return;
                 }
 
+                // Text, tables and attachments are drawn by _load_preview_extra from the server;
+                // this keeps to the short key fields.
                 const SKIP_TYPES = new Set([
-                    "Section Break","Column Break","HTML","Button","Tab Break",
-                    "Code","JSON","Long Text","Small Text","Text","Text Editor","Signature",
-                    "Attach","Attach Image","Barcode","Geolocation",
-                    "Table","Table MultiSelect","Password",
+                    "Section Break", "Column Break", "HTML", "Button", "Tab Break",
+                    "Code", "JSON", "Long Text", "Small Text", "Text", "Text Editor", "Markdown Editor",
+                    "Signature", "Attach", "Attach Image", "Barcode", "Geolocation",
+                    "Table", "Table MultiSelect", "Password",
                 ]);
-                // Noisy / technical fieldnames that clutter the preview
                 const SKIP_NAMES = new Set([
-                    "exchange_rate","conversion_rate","base_exchange_rate",
-                    "naming_series","amended_from","amended_to",
-                    "docstatus","idx","owner","modified","modified_by","creation","name",
-                    "workflow_state","letter_head","select_print_heading",
-                    "tc_name","terms","taxes_and_charges","shipping_rule",
-                    "discount_amount","additional_discount_percentage",
-                    "apply_discount_on","in_words","base_in_words",
-                    "language","meta_image","status_field","source",
-                    // base/system fields common across ERPNext doctypes
-                    "base_grand_total","base_net_total","base_total","base_tax_withholding_net_total",
-                    "outstanding_amount","debit_to","credit_to","against_expense_account",
-                    "against_income_account","remarks","user_remark","instructions",
-                    "total_advance","total_taxes_and_charges","total_billing_amount",
-                    "update_stock","set_warehouse","set_target_warehouse",
-                    "scan_barcode","barcode","image","company_address_display","customer_address",
-                    "contact_display","contact_email","contact_mobile",
-                    "shipping_address_name","billing_address",
+                    "exchange_rate", "conversion_rate", "base_exchange_rate",
+                    "naming_series", "amended_from", "amended_to",
+                    "docstatus", "idx", "owner", "modified", "modified_by", "creation", "name",
+                    "workflow_state", "letter_head", "select_print_heading",
+                    "tc_name", "terms", "taxes_and_charges", "shipping_rule",
+                    "discount_amount", "additional_discount_percentage",
+                    "apply_discount_on", "in_words", "base_in_words",
+                    "language", "meta_image", "status_field", "source",
+                    "base_grand_total", "base_net_total", "base_total", "base_tax_withholding_net_total",
+                    "outstanding_amount", "debit_to", "credit_to", "against_expense_account",
+                    "against_income_account",
+                    "total_advance", "total_taxes_and_charges", "total_billing_amount",
+                    "update_stock", "set_warehouse", "set_target_warehouse",
+                    "scan_barcode", "barcode", "image", "company_address_display", "customer_address",
+                    "contact_display", "contact_email", "contact_mobile",
+                    "shipping_address_name", "billing_address",
                 ]);
 
-                // Priority: in_preview → bold → in_list_view → any visible field
                 const candidates = meta.fields.filter((f) =>
                     !SKIP_TYPES.has(f.fieldtype) &&
                     !SKIP_NAMES.has(f.fieldname) &&
@@ -689,26 +812,17 @@ export class ApprovalInbox {
                 const priority = (f) => f.in_preview ? 0 : f.bold ? 1 : f.in_list_view ? 2 : 3;
                 candidates.sort((a, b) => priority(a) - priority(b));
 
-                const _strip_html = (s) => {
-                    const d = document.createElement("div");
-                    d.innerHTML = s;
-                    return d.textContent || d.innerText || s;
-                };
                 const _fmt_val = (f, val) => {
-                    if (f.fieldtype === "Check")
-                        return val ? __("Yes") : __("No");
-                    if (f.fieldtype === "Date")
+                    if (f.fieldtype === "Check") return val ? __("Yes") : __("No");
+                    if (f.fieldtype === "Date" || f.fieldtype === "Datetime")
                         return frappe.datetime.str_to_user(val) || val;
-                    if (f.fieldtype === "Datetime")
-                        return frappe.datetime.str_to_user(val) || val;
-                    if (["Currency","Float","Int","Percent"].includes(f.fieldtype))
-                        return _strip_html(frappe.format(val, f) || String(val));
-                    if (typeof val === "object" || Array.isArray(val))
-                        return null; // skip complex objects
+                    if (["Currency", "Float", "Int", "Percent"].includes(f.fieldtype))
+                        return _text_of(frappe.format(val, f, null, doc) || String(val));
+                    if (typeof val === "object" || Array.isArray(val)) return null;
                     return String(val);
                 };
 
-                const rows = candidates.slice(0, 8)
+                const rows = candidates.slice(0, 10)
                     .map((f) => {
                         const rendered = _fmt_val(f, doc[f.fieldname]);
                         if (rendered === null) return "";
@@ -721,76 +835,124 @@ export class ApprovalInbox {
 
                 $container.html(rows.length
                     ? `<div class="ps-ai-prev-grid">${rows.join("")}</div>`
-                    : `<span class="text-muted">${__("No key fields to preview.")}</span>`
-                );
+                    : `<span class="text-muted">${__("No key fields to preview.")}</span>`);
             },
             error: () => $container.html(`<span class="text-muted">${__("Preview failed.")}</span>`),
         });
     }
 
+    // What the person who raised it wrote, the lines, the files, and what earlier approvers said.
+    _load_preview_extra($box, doctype, docname) {
+        frappe.call({
+            method: API + "approval_preview.get_approval_preview",
+            args: { doctype, docname },
+            callback: (r) => {
+                const d = (r && r.message) || {};
+                let html = "";
+                (d.notes || []).forEach((n) => {
+                    html += `<div class="ps-ai-note"><span class="ps-ai-prev-label">${esc(n.label)}</span>
+                        <div class="ps-ai-note-text">${esc(n.text)}</div></div>`;
+                });
+                if (d.lines && (d.lines.rows || []).length) {
+                    const more = d.lines.total_rows - d.lines.rows.length;
+                    html += `<div class="ps-ai-lines">
+                        <div class="ps-ai-prev-label">${esc(d.lines.label)} (${d.lines.total_rows})</div>
+                        <table class="ps-ai-lines-table"><thead><tr>${
+                            d.lines.columns.map((c) => `<th>${esc(c)}</th>`).join("")}</tr></thead>
+                        <tbody>${d.lines.rows.map((row) =>
+                            `<tr>${row.map((v) => `<td>${esc(v)}</td>`).join("")}</tr>`).join("")}</tbody></table>
+                        ${more > 0 ? `<div class="text-muted small">${__("and {0} more — open the document for all lines", [more])}</div>` : ""}
+                    </div>`;
+                }
+                const files = d.attachments || [];
+                html += `<div class="ps-ai-files"><span class="ps-ai-prev-label">${__("Attachments")}</span> ${
+                    files.length
+                        ? files.map((f) => `<a href="${esc(f.file_url)}" target="_blank" rel="noopener" class="ps-ai-file">📎 ${esc(f.file_name)}</a>`).join(" ")
+                        : `<span class="text-muted">${__("none")}</span>`}</div>`;
+                if ((d.comments || []).length) {
+                    html += `<div class="ps-ai-comments"><div class="ps-ai-prev-label">${__("Latest comments")}</div>${
+                        d.comments.map((c) => `<div class="ps-ai-comment"><b>${esc(c.by)}</b>
+                            <span class="text-muted small">${esc(c.on)}</span> — ${esc(c.text)}</div>`).join("")}</div>`;
+                }
+                $box.html(html);
+            },
+            error: () => $box.empty(),
+        });
+    }
+
     // ── Single action with comment dialog ─────────────────────────────────────
 
-    _do_action(doctype, docname, action) {
+    _do_action(item, action) {
+        const meta = (item.action_meta || {})[action] || {};
+        const need_reason = !!meta.requires_comment;
         const dlg = new frappe.ui.Dialog({
-            title: `${__(action)}: ${esc(docname)}`,
+            title: `${__(action)}: ${item.docname}`,
             fields: [
                 {
                     fieldtype: "HTML",
                     fieldname: "doc_info",
                     options: `<div class="ps-ai-dlg-info">
-                        <strong>${__("DocType")}:</strong> ${esc(doctype)}<br>
-                        <strong>${__("Document")}:</strong> ${esc(docname)}
+                        <strong>${__("Transaction")}:</strong> ${esc(item.transaction || item.doctype)}<br>
+                        <strong>${__("Document")}:</strong> ${esc(item.docname)}
+                        ${item.party ? `<br><strong>${__("Party")}:</strong> ${esc(item.party)}` : ""}
+                        ${item.amount_display ? `<br><strong>${__("Amount")}:</strong> ${esc(item.amount_display)}` : ""}
+                        ${meta.next_state ? `<br><strong>${__("Moves to")}:</strong> ${esc(meta.next_state)}` : ""}
+                        ${meta.requires_attachment ? `<br><span class="text-success">📎 ${__("Supporting file attached")}</span>` : ""}
                     </div>`,
-                },
-                {
-                    fieldtype: "Select",
-                    fieldname: "priority",
-                    label: __("Priority"),
-                    options: "Low\nMedium\nHigh\nCritical",
-                    default: "Medium",
                 },
                 {
                     fieldtype: "Small Text",
                     fieldname: "comment",
-                    label: __("Comment"),
-                    // a leave cannot be rejected without saying why, here or on the form
-                    reqd: doctype === "Leave Application" && action === "Reject" ? 1 : 0,
-                    description: doctype === "Leave Application" && action === "Reject"
-                        ? __("Sent to the employee with the rejection.")
+                    label: need_reason ? __("Reason") : __("Comment"),
+                    reqd: need_reason ? 1 : 0,
+                    description: need_reason
+                        ? __("Required. Sent to {0} with the {1}.", [esc(item.creator || __("the person who raised it")), __(action)])
                         : __("Optional note added to the document."),
                 },
             ],
             primary_action_label: __(action),
             primary_action: (vals) => {
+                const comment = (vals.comment || "").trim();
+                if (need_reason && !comment) {
+                    frappe.msgprint(__("Give a reason for {0}.", [__(action)]));
+                    return;
+                }
                 dlg.hide();
                 frappe.dom.freeze(__("Applying — {0}…", [action]));
                 frappe.call({
-                    method: "permission_manager.permission_manager.api.approvals.quick_apply_workflow_action",
-                    args: { doctype, docname, action, comment: vals.comment || "", priority: vals.priority || "Medium" },
+                    method: API + "approvals.quick_apply_workflow_action",
+                    args: Object.assign(
+                        { doctype: item.doctype, docname: item.docname, action, comment, enforce_reason: 1 },
+                        // a ladder row's "state" is a level label, not a workflow state
+                        item.ladder ? {} : { expected_state: item.state }
+                    ),
                     callback: (r) => {
                         frappe.dom.unfreeze();
                         if (r.message?.success) {
-                            frappe.show_alert({ message: __("{0} — {1} applied.", [docname, action]), indicator: "green" });
+                            frappe.show_alert({ message: __("{0} — {1} applied.", [item.docname, action]), indicator: "green" });
                             this.load();
                         }
                     },
-                    error: () => frappe.dom.unfreeze(),
+                    error: () => { frappe.dom.unfreeze(); this.load(); },
                 });
             },
         });
         dlg.show();
     }
 
-    // ── Forward to ad-hoc approver ────────────────────────────────────────────
+    // ── Forward to ad-hoc approver (one or many) ──────────────────────────────
 
-    _do_forward(action_name, docname) {
+    _do_forward(items) {
+        const many = items.length > 1;
         const dlg = new frappe.ui.Dialog({
-            title: __("Forward: {0}", [docname]),
+            title: many ? __("Forward {0} documents", [items.length]) : __("Forward: {0}", [items[0].docname]),
             fields: [
                 {
                     fieldtype: "HTML",
                     fieldname: "info",
-                    options: `<p class="text-muted small">${__("The selected user will receive this action as an ad-hoc approver. Your action will be marked Forwarded.")}</p>`,
+                    options: `<p class="text-muted small">${__("The selected user will receive this action as an ad-hoc approver. Your action will be marked Forwarded. They must be able to open the document.")}</p>
+                        ${many ? `<div class="ps-ai-bulk-list">${items.map((i) =>
+                            `<div>${esc(i.transaction || i.doctype)} <b>${esc(i.docname)}</b></div>`).join("")}</div>` : ""}`,
                 },
                 {
                     fieldtype: "Link",
@@ -814,28 +976,32 @@ export class ApprovalInbox {
                 },
             ],
             primary_action_label: __("Forward"),
-            primary_action: (vals) => {
+            primary_action: async (vals) => {
                 if (!vals.to_user) {
                     frappe.msgprint(__("Please select a user to forward to."));
                     return;
                 }
                 dlg.hide();
-                frappe.dom.freeze(__("Forwarding…"));
-                frappe.call({
-                    method: "permission_manager.permission_manager.doctype.pm_workflow_action.pm_workflow_action.forward_workflow_action",
-                    args: { action_name, to_user: vals.to_user, comment: vals.comment || "", return_to_originator: vals.return_to_originator ? 1 : 0 },
-                    callback: (r) => {
-                        frappe.dom.unfreeze();
-                        if (r.message?.adhoc_action) {
-                            frappe.show_alert({ message: __("{0} forwarded successfully.", [docname]), indicator: "green" });
-                            this.load();
-                        }
-                    },
-                    error: () => frappe.dom.unfreeze(),
-                });
+                const results = [];
+                for (let n = 0; n < items.length; n++) {
+                    frappe.dom.freeze(__("Forwarding {0} of {1}…", [n + 1, items.length]));
+                    const res = await _call(
+                        "permission_manager.permission_manager.doctype.pm_workflow_action.pm_workflow_action.forward_workflow_action",
+                        { action_name: items[n].name, to_user: vals.to_user, comment: vals.comment || "",
+                          return_to_originator: vals.return_to_originator ? 1 : 0 });
+                    results.push(Object.assign({ item: items[n] }, res));
+                }
+                frappe.dom.unfreeze();
+                this._show_bulk_result(__("Forward"), results);
+                this.load();
             },
         });
         dlg.show();
+    }
+
+    _bulk_forward() {
+        const items = this._selected_items().filter((i) => !i.ladder && !i.is_adhoc && !i.is_waiting);
+        if (items.length) this._do_forward(items);
     }
 
     // ── Return an ad-hoc action to the originator ──────────────────────────────
@@ -875,105 +1041,435 @@ export class ApprovalInbox {
         dlg.show();
     }
 
-    // ── Bulk action ───────────────────────────────────────────────────────────
+    // ── Selection and bulk actions ────────────────────────────────────────────
 
-    _bulk_action($checked_rows, group_items, action_idx) {
-        const rows = $checked_rows.toArray();
-        if (!rows.length) return;
+    _selected_items() {
+        return this.wrapper.find("tr.ps-ai-row .ps-ai-row-chk:checked").closest("tr")
+            .toArray()
+            .map((tr) => this._by_name && this._by_name.get($(tr).attr("data-name")))
+            .filter(Boolean);
+    }
 
-        const row_actions = rows.map((row) => {
-            const docname = $(row).attr("data-docname");
-            const item    = group_items.find((i) => i.docname === docname);
-            return {
-                doctype: $(row).attr("data-doctype"),
-                docname,
-                action: item?.available_actions?.[action_idx] || "",
-            };
-        }).filter((r) => r.action);
+    _update_selection() {
+        const sel = this._selected_items();
+        const $body = this.wrapper.find(".ps-ai-body");
+        $body.find(".ps-ai-sel-count").text(sel.length ? __("{0} selected", [sel.length]) : "");
+        $body.find(".ps-ai-bulk-btn").toggle(sel.some((i) => i.bulk_approve));
+        $body.find(".ps-ai-bulk-reject-btn").toggle(sel.some((i) => i.bulk_reject));
+        $body.find(".ps-ai-bulk-fwd-btn").toggle(sel.some((i) => !i.ladder && !i.is_adhoc && !i.is_waiting));
+        const visible_selectable = this.wrapper.find("tr.ps-ai-row:visible .ps-ai-row-chk:not(:disabled)").length;
+        $body.find(".ps-ai-chk-all").prop("checked", visible_selectable > 0 && sel.length === visible_selectable);
+    }
 
-        if (!row_actions.length) {
-            frappe.show_alert({ message: __("No applicable action found."), indicator: "orange" });
+    _clear_selection() {
+        this.wrapper.find(".ps-ai-row-chk, .ps-ai-chk-all").prop("checked", false);
+        this._update_selection();
+    }
+
+    _bulk_action(mode) {
+        const selected = this._selected_items();
+        if (!selected.length) return;
+        const is_reject = mode === "reject";
+
+        const chosen = [], skipped = [];
+        selected.forEach((item) => {
+            const action = is_reject ? item.bulk_reject : item.bulk_approve;
+            if (action) chosen.push({ item, action });
+            else {
+                const metas = Object.values(item.action_meta || {});
+                const why = metas.some((m) => m.self_blocked) ? __("your own document")
+                    : metas.some((m) => m.attachment_missing) ? __("needs an attachment")
+                    : is_reject ? __("no Reject action") : __("no Approve action");
+                skipped.push({ item, why });
+            }
+        });
+        if (!chosen.length) {
+            frappe.msgprint(__("None of the selected documents can be {0} in bulk.", [is_reject ? __("rejected") : __("approved")]));
             return;
         }
 
-        frappe.confirm(
-            __("Apply <b>{0}</b> to {1} document(s)?", [row_actions[0].action, row_actions.length]),
-            () => {
-                let done = 0, failed = 0;
-                frappe.dom.freeze(__("Processing {0} documents…", [row_actions.length]));
-                const process = (idx) => {
-                    if (idx >= row_actions.length) {
-                        frappe.dom.unfreeze();
-                        frappe.show_alert({
-                            message: __("{0} applied: {1} succeeded, {2} failed.", [row_actions[0].action, done, failed]),
-                            indicator: failed ? "orange" : "green",
-                        });
-                        this.load();
-                        return;
-                    }
-                    const { doctype, docname, action } = row_actions[idx];
-                    frappe.call({
-                        method: "permission_manager.permission_manager.api.approvals.quick_apply_workflow_action",
-                        args: { doctype, docname, action, comment: "" },
-                        callback: () => { done++; process(idx + 1); },
-                        error:    () => { failed++; process(idx + 1); },
-                    });
-                };
-                process(0);
-            }
-        );
+        // what is about to happen, by transaction type and by action, before anybody confirms
+        const by_type = {};
+        chosen.forEach(({ item }) => {
+            const t = item.transaction || item.doctype;
+            by_type[t] = (by_type[t] || 0) + 1;
+        });
+        const actions = [...new Set(chosen.map((c) => c.action))];
+        const need_reason = is_reject || chosen.some(({ item, action }) => ((item.action_meta || {})[action] || {}).requires_comment);
+
+        const dlg = new frappe.ui.Dialog({
+            title: is_reject ? __("Reject {0} document(s)", [chosen.length]) : __("Approve {0} document(s)", [chosen.length]),
+            fields: [
+                {
+                    fieldtype: "HTML",
+                    fieldname: "summary",
+                    options: `<div class="ps-ai-bulk-summary">
+                        <p>${Object.entries(by_type).map(([t, n]) => `<b>${n}</b> × ${esc(t)}`).join(", ")}
+                           — ${__("action")}: <b>${actions.map((a) => esc(__(a))).join(", ")}</b></p>
+                        <div class="ps-ai-bulk-list">${chosen.map(({ item, action }) =>
+                            `<div>${esc(item.transaction || item.doctype)} <b>${esc(item.docname)}</b>
+                                ${item.party ? `· ${esc(item.party)}` : ""} ${item.amount_display ? `· ${esc(item.amount_display)}` : ""}
+                                → ${esc(__(action))}</div>`).join("")}</div>
+                        ${skipped.length ? `<p class="text-warning" style="margin-top:8px">${__("Left out")} (${skipped.length}):</p>
+                            <div class="ps-ai-bulk-list">${skipped.map(({ item, why }) =>
+                                `<div>${esc(item.docname)} — ${esc(why)}</div>`).join("")}</div>` : ""}
+                    </div>`,
+                },
+                {
+                    fieldtype: "Small Text",
+                    fieldname: "comment",
+                    label: need_reason ? __("Reason") : __("Comment"),
+                    reqd: need_reason ? 1 : 0,
+                    description: need_reason
+                        ? __("Required. Sent with each document to the person who raised it.")
+                        : __("Optional note added to every document."),
+                },
+            ],
+            primary_action_label: is_reject ? __("Reject {0}", [chosen.length]) : __("Approve {0}", [chosen.length]),
+            primary_action: async (vals) => {
+                const comment = (vals.comment || "").trim();
+                if (need_reason && !comment) {
+                    frappe.msgprint(__("Give a reason."));
+                    return;
+                }
+                dlg.hide();
+                const results = [];
+                for (let n = 0; n < chosen.length; n++) {
+                    const { item, action } = chosen[n];
+                    frappe.dom.freeze(__("Processing {0} of {1}…", [n + 1, chosen.length]));
+                    const res = await _call(API + "approvals.quick_apply_workflow_action",
+                        Object.assign({ doctype: item.doctype, docname: item.docname, action, comment, enforce_reason: 1 },
+                                      item.ladder ? {} : { expected_state: item.state }));
+                    results.push(Object.assign({ item, action }, res));
+                }
+                frappe.dom.unfreeze();
+                this._show_bulk_result(is_reject ? __("Reject") : __("Approve"), results);
+                this.load();
+            },
+        });
+        dlg.show();
+    }
+
+    _show_bulk_result(label, results) {
+        const ok = results.filter((r) => r.ok);
+        const failed = results.filter((r) => !r.ok);
+        if (!failed.length) {
+            frappe.show_alert({ message: __("{0}: {1} done.", [label, ok.length]), indicator: "green" });
+            return;
+        }
+        frappe.msgprint({
+            title: __("{0}: {1} done, {2} failed", [label, ok.length, failed.length]),
+            indicator: "orange",
+            message: `<div class="ps-ai-bulk-list">${failed.map((r) =>
+                `<div><b>${esc(r.item.docname)}</b> — ${esc(r.error)}</div>`).join("")}</div>`,
+        });
     }
 
     // ── Filter ────────────────────────────────────────────────────────────────
 
-    _apply_filter() {
-        const q    = this._search;
-        const dt   = this._filter_doctype;
-        const from = this._from_date;   // "YYYY-MM-DD" or ""
-        const to   = this._to_date;     // "YYYY-MM-DD" or ""
+    _item_visible(item) {
+        const q = this._search;
+        if (q) {
+            const hay = [item.transaction, item.doctype, item.docname, item.creator, item.role_id, item.state,
+                         item.party, item.amount_display, item.company, item.holder]
+                .filter(Boolean).join(" ").toLowerCase();
+            if (!hay.includes(q)) return false;
+        }
+        // the filter matches the transaction as labelled, not the table it lives in
+        if (this._filter_doctype && (item.transaction_filter || item.doctype) !== this._filter_doctype) return false;
+        const ciso = item.creation_iso || "";
+        if (this._from_date && ciso < this._from_date) return false;
+        if (this._to_date && ciso > this._to_date) return false;
+        const f = this._f;
+        if (f.category && item.category !== f.category) return false;
+        if (f.company && item.company !== f.company) return false;
+        if (f.priority && item.priority !== f.priority) return false;
+        if (f.role && item.role_id !== f.role) return false;
+        if (f.creator && item.creator !== f.creator) return false;
+        if (f.state && item.state !== f.state) return false;
+        return true;
+    }
 
-        this.wrapper.find(".ps-ai-row").each((_, row) => {
-            const $row = $(row);
-            const s    = ($row.attr("data-search") || "").toLowerCase();
-            // the filter matches the transaction as labelled, not the table it lives in:
-            // picking Sales Return must not bring the sales along
-            const rdt  = $row.attr("data-transaction") || $row.attr("data-doctype") || "";
-            const ciso = $row.attr("data-creation") || "";
-            const in_date = (!from || ciso >= from) && (!to || ciso <= to);
-            const show = (!q || s.includes(q)) && (!dt || rdt === dt) && in_date;
-            $row.toggle(show);
-            // Hide preview row of hidden main rows too
-            $row.next(".ps-ai-preview-row").toggle(show && $row.next(".ps-ai-preview-row").find(".ps-ai-preview-body").data("loaded"));
+    _apply_filter(opts) {
+        // A filter change clears the selection: a tick on a row that is now hidden would
+        // otherwise still be acted on. (A row removed by somebody else's action changes no
+        // filter, so the rest of the selection is kept.)
+        if (!(opts && opts.keep_selection)) this._clear_selection();
+        let shown = 0;
+        this.wrapper.find("tr.ps-ai-row").each((_, tr) => {
+            const $tr = $(tr);
+            const item = this._by_name && this._by_name.get($tr.attr("data-name"));
+            const show = !!item && this._item_visible(item);
+            $tr.toggle(show);
+            const $prev = $tr.next(".ps-ai-preview-row");
+            const open = $tr.find(".ps-ai-expand-icon").text() === "▾";
+            $prev.toggle(show && open);
+            if (show) shown++;
         });
+        const total = this.items.length;
+        this.wrapper.find(".ps-ai-total-badge").text(shown || "").toggle(!!shown);
+        this.wrapper.find(".ps-ai-shown-note").text(shown !== total ? __("{0} of {1} shown", [shown, total]) : "");
+        const any_filter = Object.values(this._f).some(Boolean);
+        this.wrapper.find(".ps-ai-clear-filters").toggle(any_filter);
+        if (opts && opts.keep_selection) this._update_selection();
+    }
 
-        this.wrapper.find(".ps-ai-group").each((_, grp) => {
-            const $grp   = $(grp);
-            const visible = $grp.find(".ps-ai-row:visible").length;
-            $grp.find(".ps-ai-grp-count").text(visible);
-            $grp.toggle(visible > 0 || (!q && !dt));
+    // ── My Requests / My Team ─────────────────────────────────────────────────
+    // What I raised (or my team raised) that is still out with an approver: who holds it, for how
+    // long, and -- for my own -- a reminder and a withdraw.
+
+    _refresh_requests_badge() {
+        // a count only: who holds each one is worked out when the tab is opened
+        frappe.call({
+            method: API + "approval_requests.get_my_requests",
+            args: { scope: "mine", light: 1 },
+            callback: (r) => {
+                const count = (r.message || []).length;
+                this.wrapper.find(".ps-ai-requests-badge").text(count || "").toggle(!!count);
+            },
         });
+    }
 
-        const grand = this.wrapper.find(".ps-ai-row:visible").length;
-        this.wrapper.find(".ps-ai-total-badge").text(grand || "").toggle(!!grand);
+    _render_requests(scope) {
+        const $body = this.wrapper.find(".ps-ai-body");
+        $body.html(`<div class="ps-loading">${__("Loading…")}</div>`);
+        this._request_scope = scope;
+        this._request_rows = [];
+        this._team_sent_back = [];
+        const calls = [_call(API + "approval_requests.get_my_requests", { scope })];
+        if (scope === "team") calls.push(_call(API + "approvals.get_sent_back_documents", { team: 1 }));
+        Promise.all(calls).then(([req, sb]) => {
+            if (this._request_scope !== scope) return;
+            if (!req.ok) {
+                $body.html(`<div class="ps-ai-empty"><p>${__("Failed to load.")}</p><p class="text-muted small">${esc(req.error)}</p></div>`);
+                return;
+            }
+            this._request_rows = req.message || [];
+            this._team_sent_back = (sb && sb.ok && sb.message) || [];
+            this._paint_requests();
+        });
+    }
+
+    _filter_rows(rows, fields) {
+        const term = (this._search || "").trim().toLowerCase();
+        const dt = this._filter_doctype || "";
+        return rows.filter((row) => {
+            if (dt && (row.transaction_filter || row.doctype) !== dt) return false;
+            if (this._from_date && row.creation_iso && row.creation_iso < this._from_date) return false;
+            if (this._to_date && row.creation_iso && row.creation_iso > this._to_date) return false;
+            if (!term) return true;
+            return fields.map((f) => row[f]).filter(Boolean).join(" ").toLowerCase().includes(term);
+        });
+    }
+
+    _paint_requests() {
+        const team = this._request_scope === "team";
+        const $body = this.wrapper.find(".ps-ai-body");
+        const rows = this._filter_rows(this._request_rows || [],
+            ["transaction", "doctype", "docname", "state", "party", "with_text", "submitted_by", "company"]);
+
+        let html = `<div class="ps-ai-hist-bar"><span class="text-muted">${
+            team ? __("Documents raised by people who report to you, still waiting on an approver")
+                 : __("Documents you raised that are still waiting on an approver — longest waiting first")
+        }</span></div>`;
+
+        if (!rows.length) {
+            html += `<div class="ps-ai-empty">${frappe.utils.icon("tick-circle", "xl")}
+                <h4>${team ? __("Nothing in flight for your team") : __("Nothing waiting")}</h4>
+                <p>${team ? __("No open approvals on your team's documents.")
+                          : __("None of your documents is waiting on an approver.")}</p></div>`;
+        } else {
+            html += `<div class="ps-ai-table-wrap"><table class="ps-matrix-table ps-ai-table ps-ai-req-table">
+                <thead><tr>
+                    <th>${__("Waiting")}</th>
+                    <th>${__("Transaction")}</th>
+                    <th>${__("#")}</th>
+                    <th>${__("Party")}</th>
+                    <th>${__("Amount")}</th>
+                    <th>${__("Stage")}</th>
+                    <th>${__("With")}</th>
+                    ${team ? `<th>${__("Raised By")}</th>` : ""}
+                    <th class="ps-ai-col-actions">${__("Actions")}</th>
+                </tr></thead><tbody>
+                ${rows.map((row, i) => `
+                    <tr class="ps-ai-req-row${row.no_eligible_approver ? " ps-ai-row-stuck" : ""}" data-idx="${i}">
+                        <td class="ps-ai-req-trigger" data-label="${__("Waiting")}" style="cursor:pointer"
+                            title="${__("At this stage since {0}. Click for the approval chain.", [esc(row.waiting_since)])}">
+                            <span class="ps-ai-days-badge ${_days_class(row.waiting_days)}">${row.waiting_days}d</span>
+                            <span class="ps-ai-expand-icon">▸</span>
+                            ${row.doc_days > row.waiting_days ? `<div class="ps-ai-sub text-muted">${__("doc {0}d", [row.doc_days])}</div>` : ""}
+                        </td>
+                        <td data-label="${__("Transaction")}" title="${esc(row.doctype)}">${esc(row.transaction || row.doctype)}</td>
+                        <td data-label="${__("#")}"><a href="${esc(row.doc_url)}" target="_blank">${esc(row.docname)}</a></td>
+                        <td data-label="${__("Party")}">${esc(row.party)}</td>
+                        <td data-label="${__("Amount")}">${esc(row.amount_display)}</td>
+                        <td data-label="${__("Stage")}"><span class="ps-ai-state-badge">${esc(row.state)}</span></td>
+                        <td data-label="${__("With")}">${row.no_eligible_approver
+                            ? `<span class="ps-ai-stuck-badge" title="${__("No enabled user who holds the approving role may open this document")}">⚠ ${__("Nobody can act — contact your System Manager")}</span>`
+                            : `${row.is_forwarded ? `<span class="text-muted">${__("forwarded to")}</span> ` : ""}${esc(row.with_text)}`}</td>
+                        ${team ? `<td data-label="${__("Raised By")}">${esc(row.submitted_by)}</td>` : ""}
+                        <td class="ps-ai-col-actions">
+                            ${row.can_remind ? `<button class="btn btn-xs btn-default ps-ai-remind-btn" ${row.reminded_recently ? "disabled" : ""}
+                                title="${row.reminded_recently ? __("Already reminded in the last 24 hours") : __("Send the approver a reminder")}">⏰<span class="ps-ai-btn-label"> ${__("Remind")}</span></button>` : ""}
+                            ${row.can_withdraw ? `<button class="btn btn-xs btn-default ps-ai-withdraw-btn"
+                                title="${__("Pull it back to draft, with a reason")}">↶<span class="ps-ai-btn-label"> ${__("Withdraw")}</span></button>` : ""}
+                            <a href="${esc(row.doc_url)}" target="_blank" class="btn btn-xs btn-default" title="${__("Open document")}">→<span class="ps-ai-btn-label"> ${__("Open")}</span></a>
+                        </td>
+                    </tr>
+                    <tr class="ps-ai-req-detail" data-idx="${i}" style="display:none">
+                        <td colspan="${team ? 9 : 8}" class="ps-ai-preview-cell"><div class="ps-ai-life"></div></td>
+                    </tr>`).join("")}
+                </tbody></table></div>`;
+        }
+
+        if (team) {
+            const sb = this._filter_rows(this._team_sent_back || [],
+                ["transaction", "doctype", "docname", "state", "sent_back_by", "submitted_by", "reason"]);
+            html += `<div class="ps-ai-hist-bar" style="margin-top:16px"><strong>${__("Sent back to your team")}</strong>
+                <span class="text-muted">(${sb.length})</span></div>`;
+            html += sb.length ? this._sent_back_table(sb) : `<p class="text-muted" style="padding:8px">${__("Nothing sent back.")}</p>`;
+        }
+        $body.html(html);
+
+        $body.find(".ps-ai-req-trigger").on("click", (e) => {
+            const $tr = $(e.currentTarget).closest("tr");
+            const idx = $tr.data("idx");
+            const $detail = $body.find(`tr.ps-ai-req-detail[data-idx="${idx}"]`);
+            if ($detail.is(":visible")) { $detail.hide(); $tr.find(".ps-ai-expand-icon").text("▸"); return; }
+            $detail.show();
+            $tr.find(".ps-ai-expand-icon").text("▾");
+            const $life = $detail.find(".ps-ai-life");
+            if ($life.data("loaded")) return;
+            $life.data("loaded", true);
+            this._load_lifecycle($life, rows[idx]);
+        });
+        $body.find(".ps-ai-remind-btn").on("click", (e) => this._do_remind(rows[$(e.currentTarget).closest("tr").data("idx")]));
+        $body.find(".ps-ai-withdraw-btn").on("click", (e) => this._do_withdraw(rows[$(e.currentTarget).closest("tr").data("idx")]));
+    }
+
+    _do_remind(row) {
+        frappe.confirm(__("Send a reminder about {0} to whoever holds it? (Once a day.)", [esc(row.docname)]), () => {
+            frappe.call({
+                method: API + "approval_requests.remind_approver",
+                args: { doctype: row.doctype, docname: row.docname },
+                freeze: true,
+                callback: (r) => {
+                    frappe.show_alert({ message: __("Reminder sent to {0} people.", [(r.message || {}).reminded || 0]), indicator: "green" });
+                    this._render_requests(this._request_scope);
+                },
+            });
+        });
+    }
+
+    _do_withdraw(row) {
+        const dlg = new frappe.ui.Dialog({
+            title: __("Withdraw {0}", [row.docname]),
+            fields: [
+                {
+                    fieldtype: "HTML",
+                    fieldname: "info",
+                    options: `<p class="text-muted small">${__("Pulls the document back to its first state so you can correct it. The approver's pending action closes, and the withdrawal and your reason are recorded on the document.")}</p>`,
+                },
+                { fieldtype: "Small Text", fieldname: "reason", label: __("Reason"), reqd: 1 },
+            ],
+            primary_action_label: __("Withdraw"),
+            primary_action: (vals) => {
+                if (!(vals.reason || "").trim()) return;
+                dlg.hide();
+                frappe.call({
+                    method: API + "approval_requests.withdraw_request",
+                    args: { doctype: row.doctype, docname: row.docname, reason: vals.reason },
+                    freeze: true,
+                    callback: (r) => {
+                        frappe.show_alert({ message: __("{0} withdrawn to {1}.", [row.docname, (r.message || {}).state || ""]), indicator: "blue" });
+                        this._render_requests(this._request_scope);
+                        this._refresh_requests_badge();
+                    },
+                });
+            },
+        });
+        dlg.show();
+    }
+
+    // ── Out of office ─────────────────────────────────────────────────────────
+
+    _do_away() {
+        const mine = (this._ctx.away && this._ctx.away.mine) || [];
+        const covering = (this._ctx.away && this._ctx.away.covering) || [];
+        const current = mine.length
+            ? `<div class="ps-ai-away-list">${mine.map((a) => `
+                <div class="ps-ai-away-row">
+                    ${a.running ? `<span class="indicator-pill orange">${__("Running")}</span>` : `<span class="indicator-pill blue">${__("Planned")}</span>`}
+                    ${esc(frappe.datetime.str_to_user(a.from_date))} → ${esc(frappe.datetime.str_to_user(a.to_date))},
+                    ${__("covered by {0}", [`<b>${esc(a.substitute_name)}</b>`])}
+                    <button class="btn btn-xs btn-default ps-ai-end-away" data-name="${esc(a.name)}">${a.running ? __("End now") : __("Call off")}</button>
+                </div>`).join("")}</div>`
+            : `<p class="text-muted small">${__("No absence recorded.")}</p>`;
+        const cover_html = covering.length
+            ? `<p class="small">${__("You are covering for:")} ${covering.map((c) => `<b>${esc(c.original_name)}</b> (${__("until {0}", [esc(frappe.datetime.str_to_user(c.to_date))])})`).join(", ")}</p>`
+            : "";
+
+        const dlg = new frappe.ui.Dialog({
+            title: __("Out of office"),
+            fields: [
+                { fieldtype: "HTML", fieldname: "current", options: current + cover_html },
+                { fieldtype: "Section Break", label: __("Record an absence") },
+                {
+                    fieldtype: "HTML", fieldname: "help",
+                    options: `<p class="text-muted small">${__("While you are away, the person you choose may act on the approvals waiting on your roles, for documents you could open yourself. Approvals sent to you by name through the approval chain go to them too. At most 90 days.")}</p>`,
+                },
+                { fieldtype: "Link", fieldname: "substitute", label: __("Who covers"), options: "User",
+                  filters: { enabled: 1, user_type: "System User" } },
+                { fieldtype: "Date", fieldname: "from_date", label: __("From"), default: frappe.datetime.get_today() },
+                { fieldtype: "Date", fieldname: "to_date", label: __("To") },
+                { fieldtype: "Small Text", fieldname: "reason", label: __("Note") },
+            ],
+            primary_action_label: __("Save absence"),
+            primary_action: (vals) => {
+                if (!vals.substitute || !vals.from_date || !vals.to_date) {
+                    frappe.msgprint(__("Choose who covers, and the From and To dates."));
+                    return;
+                }
+                frappe.call({
+                    method: API + "approver_away.set_my_away",
+                    args: { substitute: vals.substitute, from_date: vals.from_date, to_date: vals.to_date, reason: vals.reason || "" },
+                    freeze: true,
+                    callback: () => {
+                        dlg.hide();
+                        frappe.show_alert({ message: __("Absence saved."), indicator: "green" });
+                        this._load_context();
+                    },
+                });
+            },
+        });
+        dlg.$wrapper.on("click", ".ps-ai-end-away", (e) => {
+            const name = $(e.currentTarget).data("name");
+            frappe.call({
+                method: API + "approver_away.end_my_away",
+                args: { name },
+                freeze: true,
+                callback: () => {
+                    dlg.hide();
+                    frappe.show_alert({ message: __("Absence ended."), indicator: "blue" });
+                    this._load_context();
+                },
+            });
+        });
+        dlg.show();
     }
 
     // ── Sent Back tab ─────────────────────────────────────────────────────────
-    // A document an approver rejected or returned for correction leaves every other view: its
-    // action is Completed so Pending drops it, and the document itself reverts to a draft that
-    // nothing lists. The person who has to fix it was the only one never shown where it went --
-    // on this site seventeen were outstanding, the oldest for 57 days.
+    // A document an approver rejected or returned for correction leaves every other view; the
+    // person who has to fix it was the only one never shown where it went.
 
     _refresh_sent_back_badge() {
-        // fetched on load rather than on click, so somebody who never opens the tab still sees
-        // that something of theirs is waiting
         frappe.call({
-            method: "permission_manager.permission_manager.api.approvals.get_sent_back_documents",
+            method: API + "approvals.get_sent_back_documents",
             args: { all_users: 0 },
             callback: (r) => {
                 this._sent_back_rows = r.message || [];
                 const count = this._sent_back_rows.length;
-                this.wrapper.find(".ps-ai-sentback-badge")
-                    .text(count || "").toggle(!!count);
+                this.wrapper.find(".ps-ai-sentback-badge").text(count || "").toggle(!!count);
                 if (this._active_tab === "sent_back") this._paint_sent_back();
             },
         });
@@ -987,7 +1483,7 @@ export class ApprovalInbox {
         const all_users = is_sysmgr && !!this._sent_back_all_users;
 
         frappe.call({
-            method: "permission_manager.permission_manager.api.approvals.get_sent_back_documents",
+            method: API + "approvals.get_sent_back_documents",
             args: Object.assign(
                 { all_users: all_users ? 1 : 0 },
                 this._from_date ? { from_date: this._from_date } : {},
@@ -1005,25 +1501,46 @@ export class ApprovalInbox {
         });
     }
 
+    _sent_back_table(rows) {
+        return `<div class="ps-ai-table-wrap">
+            <table class="ps-matrix-table ps-ai-table ps-ai-sb-table">
+                <thead><tr>
+                    <th>${__("Sent Back On")}</th>
+                    <th>${__("Days")}</th>
+                    <th>${__("Transaction")}</th>
+                    <th>${__("#")}</th>
+                    <th>${__("State")}</th>
+                    <th>${__("Sent Back By")}</th>
+                    <th>${__("Raised By")}</th>
+                    <th>${__("Reason")}</th>
+                    <th></th>
+                </tr></thead>
+                <tbody>${rows.map((row) => `
+                    <tr>
+                        <td data-label="${__("Sent Back On")}">${esc(row.sent_back_on ? frappe.datetime.str_to_user(row.sent_back_on) : "")}</td>
+                        <td data-label="${__("Days")}"><span class="ps-ai-days-badge ${_days_class(row.days)}">${row.days}</span></td>
+                        <td data-label="${__("Transaction")}" title="${esc(row.doctype)}">${esc(row.transaction || row.doctype)}</td>
+                        <td data-label="${__("#")}"><a href="${esc(row.doc_url)}" target="_blank">${esc(row.docname)}</a></td>
+                        <td data-label="${__("State")}"><span class="ps-ai-state-badge">${esc(row.state)}</span></td>
+                        <td data-label="${__("Sent Back By")}">${esc(row.sent_back_by)}${row.role ? ` <span class="text-muted">(${esc(row.role)})</span>` : ""}</td>
+                        <td data-label="${__("Raised By")}">${esc(row.submitted_by)}</td>
+                        <td data-label="${__("Reason")}" class="ps-ai-sentback-reason">${esc(row.reason) || `<span class="text-muted">${__("no reason given")}</span>`}</td>
+                        <td><a href="${esc(row.doc_url)}" target="_blank"
+                               class="btn btn-xs btn-default" title="${__("Open and correct")}">→<span class="ps-ai-btn-label"> ${__("Open")}</span></a></td>
+                    </tr>`).join("")}</tbody>
+            </table>
+        </div>`;
+    }
+
     _paint_sent_back() {
         const $body = this.wrapper.find(".ps-ai-body");
         const is_sysmgr = (frappe.user_roles || []).includes("System Manager");
-        const loaded = this._sent_back_rows || [];
-
-        const term = (this._search || "").trim().toLowerCase();
-        const dt = this._filter_doctype || "";
-        const rows = loaded.filter((row) => {
-            if (dt && (row.transaction_filter || row.doctype) !== dt) return false;
-            if (!term) return true;
-            return [row.transaction, row.doctype, row.docname, row.state, row.sent_back_by,
-                    row.submitted_by, row.reason]
-                .filter(Boolean).join(" ").toLowerCase().includes(term);
-        });
+        const rows = this._filter_rows(this._sent_back_rows || [],
+            ["transaction", "doctype", "docname", "state", "sent_back_by", "submitted_by", "reason"]);
 
         const toggle = is_sysmgr
             ? `<label class="ps-ai-allusers">
-                   <input type="checkbox" class="ps-ai-sentback-allusers-chk" ${
-                       this._sent_back_showed_all ? "checked" : ""} />
+                   <input type="checkbox" class="ps-ai-sentback-allusers-chk" ${this._sent_back_showed_all ? "checked" : ""} />
                    ${__("All users")}
                </label>`
             : "";
@@ -1042,44 +1559,11 @@ export class ApprovalInbox {
             return;
         }
 
-        const body = rows.map((row) => `
-            <tr>
-                <td>${esc(row.sent_back_on ? frappe.datetime.str_to_user(row.sent_back_on) : "")}</td>
-                <td><span class="ps-ai-days-badge ${
-                    row.days > 30 ? "ps-ai-days-critical" : row.days > 7 ? "ps-ai-days-warn" : "ps-ai-days-ok"
-                }">${row.days}</span></td>
-                <td title="${esc(row.doctype)}">${esc(row.transaction || row.doctype)}</td>
-                <td><a href="${esc(row.doc_url)}" target="_blank">${esc(row.docname)}</a></td>
-                <td><span class="ps-ai-state-badge">${esc(row.state)}</span></td>
-                <td>${esc(row.sent_back_by)}${row.role ? ` <span class="text-muted">(${esc(row.role)})</span>` : ""}</td>
-                <td>${esc(row.submitted_by)}</td>
-                <td class="ps-ai-sentback-reason">${esc(row.reason) || `<span class="text-muted">${__("no reason given")}</span>`}</td>
-                <td><a href="${esc(row.doc_url)}" target="_blank"
-                       class="btn btn-xs btn-default" title="${__("Open and correct")}">→</a></td>
-            </tr>`).join("");
-
         $body.html(`
             <div class="ps-ai-hist-bar">
-                <span class="text-muted">${
-                    __("{0} document(s) waiting to be corrected — oldest first", [rows.length])
-                }</span>${toggle}
+                <span class="text-muted">${__("{0} document(s) waiting to be corrected — oldest first", [rows.length])}</span>${toggle}
             </div>
-            <div class="ps-ai-table-wrap">
-            <table class="ps-matrix-table ps-ai-table">
-                <thead><tr>
-                    <th>${__("Sent Back On")}</th>
-                    <th>${__("Days")}</th>
-                    <th>${__("Transaction")}</th>
-                    <th>${__("#")}</th>
-                    <th>${__("State")}</th>
-                    <th>${__("Sent Back By")}</th>
-                    <th>${__("Raised By")}</th>
-                    <th>${__("Reason")}</th>
-                    <th></th>
-                </tr></thead>
-                <tbody>${body}</tbody>
-            </table>
-            </div>`);
+            ${this._sent_back_table(rows)}`);
         this._bind_sent_back_controls();
     }
 
@@ -1092,47 +1576,27 @@ export class ApprovalInbox {
 
     // ── History tab ───────────────────────────────────────────────────────────
 
-    // The Colleagues tab exists only where PM Settings turns it on; ask once per load.
-    _refresh_colleagues_tab() {
-        frappe.call({
-            method: "permission_manager.permission_manager.api.approvals.colleague_approvals_status",
-            callback: (r) => {
-                const on = !!(r.message && r.message.enabled);
-                this.wrapper.find(".ps-ai-colleagues-tab").toggle(on);
-                if (!on && this._active_tab === "colleagues") {
-                    this.wrapper.find('.ps-ai-nav-tab[data-tab="pending"]').trigger("click");
-                }
-            },
-        });
-    }
-
     _render_history() {
         const $body = this.wrapper.find(".ps-ai-body");
         $body.html(`<div class="ps-loading">${__("Loading history…")}</div>`);
 
-        // Only a System Manager may look beyond their own actions, and the server enforces
-        // that too - this just decides whether the box is worth showing.
+        // Only a System Manager may look beyond their own actions, and the server enforces that.
         const is_sysmgr = (frappe.user_roles || []).includes("System Manager");
-        // The Colleagues tab reads the same shape of rows from its own endpoint, always with the
-        // "Submitted By" column (the rows are other people's by definition).
         const colleagues = this._active_tab === "colleagues";
         const all_users = colleagues || (is_sysmgr && !!this._history_all_users);
 
         frappe.call({
             method: colleagues
-                ? "permission_manager.permission_manager.api.approvals.get_colleague_approvals"
-                : "permission_manager.permission_manager.api.approvals.get_my_approval_history",
-            // Only send a date when there is one: an empty value reaches the server as the
-            // string "null", which is not a date and used to fail the whole request.
+                ? API + "approvals.get_colleague_approvals"
+                : API + "approvals.get_my_approval_history",
+            // Only send a date when there is one: an empty value reaches the server as "null".
             args: Object.assign(
                 colleagues ? { limit: 500 } : { limit: 500, all_users: all_users ? 1 : 0 },
                 this._from_date ? { from_date: this._from_date } : {},
                 this._to_date ? { to_date: this._to_date } : {},
-                // the dropdown's value, which carries the return reading with the doctype
                 this._filter_doctype ? { transaction: this._filter_doctype } : {}
             ),
             callback: (r) => {
-                // Kept so the search and transaction filters can repaint without refetching.
                 this._history_rows = r.message || [];
                 this._history_showed_all = all_users;
                 this._paint_history();
@@ -1146,9 +1610,8 @@ export class ApprovalInbox {
         });
     }
 
-    // Filter what is already loaded. The dates are a server concern - they decide which
-    // actions were fetched - but search and transaction only narrow the rows on screen, so
-    // typing does not hit the database on every keystroke.
+    // Filter what is already loaded. The dates are a server concern; search and transaction only
+    // narrow the rows on screen.
     _paint_history() {
         const $body = this.wrapper.find(".ps-ai-body");
         const is_sysmgr = (frappe.user_roles || []).includes("System Manager");
@@ -1156,9 +1619,7 @@ export class ApprovalInbox {
         const all_users = !!this._history_showed_all;
         const loaded = this._history_rows || [];
 
-        // The dropdown is populated from the Pending tab, so a doctype that only appears in
-        // history could not be selected. Add the missing ones rather than rebuild the list,
-        // which would drop whatever Pending put there.
+        // The dropdown is populated from the Pending tab; add any doctype only history has.
         const $dt = this.wrapper.find(".ps-ai-dt-filter");
         const known = new Set($dt.find("option").map((i, o) => $(o).val()).get());
         const extra = new Map();
@@ -1168,8 +1629,7 @@ export class ApprovalInbox {
         });
         [...extra.entries()]
             .sort((a, b) => a[1].localeCompare(b[1]))
-            .forEach(([value, label]) =>
-                $dt.append(`<option value="${esc(value)}">${esc(label)}</option>`));
+            .forEach(([value, label]) => $dt.append(`<option value="${esc(value)}">${esc(label)}</option>`));
 
         const term = (this._search || "").trim().toLowerCase();
         const dt = this._filter_doctype || "";
@@ -1181,118 +1641,114 @@ export class ApprovalInbox {
                 .filter(Boolean).join(" ").toLowerCase().includes(term);
         });
 
-        {
-                const window_note = this._from_date || this._to_date
-                    ? __("Showing {0} to {1}", [this._from_date || "…", this._to_date || "…"])
-                    : __("Showing the last 30 days — set the dates above for another period");
+        const window_note = this._from_date || this._to_date
+            ? __("Showing {0} to {1}", [this._from_date || "…", this._to_date || "…"])
+            : __("Showing the last 30 days — set the dates above for another period");
 
-                const toggle = is_sysmgr && !colleagues
-                    ? `<label class="ps-ai-allusers">
-                           <input type="checkbox" class="ps-ai-allusers-chk" ${all_users ? "checked" : ""} />
-                           ${__("All users")}
-                       </label>`
-                    : "";
+        const toggle = is_sysmgr && !colleagues
+            ? `<label class="ps-ai-allusers">
+                   <input type="checkbox" class="ps-ai-allusers-chk" ${all_users ? "checked" : ""} />
+                   ${__("All users")}
+               </label>`
+            : "";
 
-                const bar = `<div class="ps-ai-hist-bar">
-                        <span class="text-muted">${window_note}${
-                            loaded.length >= 500 ? " · " + __("first 500 shown") : ""}${
-                            rows.length !== loaded.length
-                                ? " · " + __("{0} of {1} match the filters", [rows.length, loaded.length])
-                                : ""}</span>
-                        ${toggle}
-                    </div>`;
+        const bar = `<div class="ps-ai-hist-bar">
+                <span class="text-muted">${window_note}${
+                    loaded.length >= 500 ? " · " + __("first 500 shown") : ""}${
+                    rows.length !== loaded.length
+                        ? " · " + __("{0} of {1} match the filters", [rows.length, loaded.length])
+                        : ""}</span>
+                ${toggle}
+            </div>`;
 
-                if (!rows.length) {
-                    const filtered_out = loaded.length > 0;
-                    $body.html(bar + `<div class="ps-ai-empty"><h4>${
-                        filtered_out ? __("Nothing matches the filters.")
-                            : colleagues ? __("No approvals by colleagues in this period.")
-                            : all_users ? __("No approvals in this period.")
-                            : __("No approval history yet.")
-                    }</h4><p class="text-muted">${
-                        filtered_out
-                            ? __("{0} rows were loaded for this period. Clear the search or the transaction filter.",
-                                 [loaded.length])
-                            : colleagues
-                                ? __("Approvals done by others who hold one of your approver roles appear here.")
-                            : all_users
-                                ? __("Nobody completed an approval in the selected dates.")
-                                : __("Actions appear here once approvals are processed on your documents.")
-                    }</p></div>`);
-                    $body.find(".ps-ai-allusers-chk").on("change", (e) => {
-                        this._history_all_users = $(e.target).is(":checked");
-                        this._render_history();
-                    });
-                    return;
-                }
-                const html = `
-                    <div class="ps-ai-table-wrap">
-                    <table class="ps-matrix-table ps-ai-table">
-                        <thead><tr>
-                            <th>${__("Date")}</th>
-                            <th>${__("Transaction")}</th>
-                            <th>${__("#")}</th>
-                            <th>${__("Approved At State")}</th>
-                            <th>${__("Current State")}</th>
-                            <th>${__("Actioned By")}</th>
-                            ${all_users ? `<th>${__("Submitted By")}</th>` : ""}
-                            <th>${colleagues ? __("Shared Role") : __("Via Role")}</th>
-                        </tr></thead>
-                        <tbody>
-                        ${rows.map((row, i) => `<tr class="ps-ai-hist-row" data-idx="${i}">
-                                <td class="ps-ai-hist-trigger" title="${__("Click for the full route and every approval on it")}" style="cursor:pointer">
-                                    ${esc(row.date)} <span class="ps-ai-expand-icon">▸</span>
-                                </td>
-                                <td title="${esc(row.doctype)}">${esc(row.transaction || row.doctype)}</td>
-                                <td>
-                                    <a href="${esc(row.doc_url)}" target="_blank">${esc(row.docname)}</a>
-                                    ${row.event_count > 1
-                                        ? `<span class="ps-ai-steps" title="${
-                                            __("{0} approval steps — expand to see them", [row.event_count])
-                                          }">${row.event_count}</span>`
-                                        : ""}
-                                </td>
-                                <td><span class="ps-ai-state-badge">${esc(row.action_state || "—")}</span></td>
-                                <td><span class="ps-ai-state-badge ps-ai-state-current">${esc(row.current_state || "—")}</span></td>
-                                <td>${esc(row.completed_by || "—")}</td>
-                                ${all_users ? `<td>${esc(row.submitted_by || "—")}</td>` : ""}
-                                <td>${esc(row.role || "—")}</td>
-                            </tr>
-                            <tr class="ps-ai-hist-detail" data-idx="${i}" style="display:none">
-                                <td colspan="${all_users ? 8 : 7}" class="ps-ai-preview-cell">
-                                    <div class="ps-ai-life"></div>
-                                </td>
-                            </tr>`).join("")}
-                        </tbody>
-                    </table>
-                    </div>
-                `;
-                $body.html(bar + html);
-
-                $body.find(".ps-ai-allusers-chk").on("change", (e) => {
-                    this._history_all_users = $(e.target).is(":checked");
-                    this._render_history();
-                });
-
-                $body.find(".ps-ai-hist-trigger").on("click", (e) => {
-                    const $tr = $(e.currentTarget).closest("tr");
-                    const idx = $tr.data("idx");
-                    const row = rows[idx];
-                    const $detail = $body.find(`tr.ps-ai-hist-detail[data-idx="${idx}"]`);
-                    const $icon = $tr.find(".ps-ai-expand-icon");
-                    if ($detail.is(":visible")) {
-                        $detail.hide();
-                        $icon.text("▸");
-                        return;
-                    }
-                    $detail.show();
-                    $icon.text("▾");
-                    const $life = $detail.find(".ps-ai-life");
-                    if ($life.data("loaded")) return;
-                    $life.data("loaded", true);
-                    this._load_lifecycle($life, row, { history: true });
-                });
+        if (!rows.length) {
+            const filtered_out = loaded.length > 0;
+            $body.html(bar + `<div class="ps-ai-empty"><h4>${
+                filtered_out ? __("Nothing matches the filters.")
+                    : colleagues ? __("No approvals by colleagues in this period.")
+                    : all_users ? __("No approvals in this period.")
+                    : __("No approval history yet.")
+            }</h4><p class="text-muted">${
+                filtered_out
+                    ? __("{0} rows were loaded for this period. Clear the search or the transaction filter.", [loaded.length])
+                    : colleagues
+                        ? __("Approvals done by others who hold one of your approver roles appear here.")
+                    : all_users
+                        ? __("Nobody completed an approval in the selected dates.")
+                        : __("Actions appear here once approvals are processed on your documents.")
+            }</p></div>`);
+            $body.find(".ps-ai-allusers-chk").on("change", (e) => {
+                this._history_all_users = $(e.target).is(":checked");
+                this._render_history();
+            });
+            return;
         }
+        const cols = all_users ? 8 : 7;
+        const html = `
+            <div class="ps-ai-table-wrap">
+            <table class="ps-matrix-table ps-ai-table ps-ai-hist-table">
+                <thead><tr>
+                    <th>${__("Date")}</th>
+                    <th>${__("Transaction")}</th>
+                    <th>${__("#")}</th>
+                    <th>${__("Approved At State")}</th>
+                    <th>${__("Current State")}</th>
+                    <th>${__("Actioned By")}</th>
+                    ${all_users ? `<th>${__("Submitted By")}</th>` : ""}
+                    <th>${colleagues ? __("Shared Role") : __("Via Role")}</th>
+                </tr></thead>
+                <tbody>
+                ${rows.map((row, i) => `<tr class="ps-ai-hist-row" data-idx="${i}">
+                        <td class="ps-ai-hist-trigger" data-label="${__("Date")}" title="${__("Click for the full route and every approval on it")}" style="cursor:pointer">
+                            ${esc(row.date)} <span class="ps-ai-expand-icon">▸</span>
+                        </td>
+                        <td data-label="${__("Transaction")}" title="${esc(row.doctype)}">${esc(row.transaction || row.doctype)}</td>
+                        <td data-label="${__("#")}">
+                            <a href="${esc(row.doc_url)}" target="_blank">${esc(row.docname)}</a>
+                            ${row.event_count > 1
+                                ? `<span class="ps-ai-steps" title="${__("{0} approval steps — expand to see them", [row.event_count])}">${row.event_count}</span>`
+                                : ""}
+                        </td>
+                        <td data-label="${__("Approved At State")}"><span class="ps-ai-state-badge">${esc(row.action_state || "—")}</span></td>
+                        <td data-label="${__("Current State")}"><span class="ps-ai-state-badge ps-ai-state-current">${esc(row.current_state || "—")}</span></td>
+                        <td data-label="${__("Actioned By")}">${esc(row.completed_by || "—")}</td>
+                        ${all_users ? `<td data-label="${__("Submitted By")}">${esc(row.submitted_by || "—")}</td>` : ""}
+                        <td data-label="${colleagues ? __("Shared Role") : __("Via Role")}">${esc(row.role || "—")}</td>
+                    </tr>
+                    <tr class="ps-ai-hist-detail" data-idx="${i}" style="display:none">
+                        <td colspan="${cols}" class="ps-ai-preview-cell">
+                            <div class="ps-ai-life"></div>
+                        </td>
+                    </tr>`).join("")}
+                </tbody>
+            </table>
+            </div>
+        `;
+        $body.html(bar + html);
+
+        $body.find(".ps-ai-allusers-chk").on("change", (e) => {
+            this._history_all_users = $(e.target).is(":checked");
+            this._render_history();
+        });
+
+        $body.find(".ps-ai-hist-trigger").on("click", (e) => {
+            const $tr = $(e.currentTarget).closest("tr");
+            const idx = $tr.data("idx");
+            const row = rows[idx];
+            const $detail = $body.find(`tr.ps-ai-hist-detail[data-idx="${idx}"]`);
+            const $icon = $tr.find(".ps-ai-expand-icon");
+            if ($detail.is(":visible")) {
+                $detail.hide();
+                $icon.text("▸");
+                return;
+            }
+            $detail.show();
+            $icon.text("▾");
+            const $life = $detail.find(".ps-ai-life");
+            if ($life.data("loaded")) return;
+            $life.data("loaded", true);
+            this._load_lifecycle($life, row, { history: true });
+        });
     }
 
     // ── Analytics tab ─────────────────────────────────────────────────────────
@@ -1302,7 +1758,7 @@ export class ApprovalInbox {
         $body.html(`<div class="ps-loading">${__("Loading analytics…")}</div>`);
 
         frappe.call({
-            method: "permission_manager.permission_manager.api.approvals.get_approval_analytics",
+            method: API + "approvals.get_approval_analytics",
             callback: (r) => {
                 const d = r.message || {};
                 const { summary, volume_by_doctype = [], longest_pending = [], top_approvers = [] } = d;

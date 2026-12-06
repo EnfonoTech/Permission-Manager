@@ -521,6 +521,30 @@ def get_allowed_transitions_for_user(
     doc_owner = get_original_submitter(doc) if doc else None
     doc_type = doc.get("doctype") if doc else None
 
+    # Covering for an absent approver (PM Approver Delegation, see api/approver_away.py): a role
+    # the absent person holds counts as this user's for a document the absent person could open
+    # themselves. Never for Administrator / Guest, and only while the delegation runs.
+    covered: dict = {}
+    if doc is not None and doc.get("name"):
+        try:
+            from .api.approver_away import delegated_roles
+
+            covered = delegated_roles(user, doc_type)
+        except Exception:
+            covered = {}
+
+    def _holds(role):
+        if not role:
+            return False
+        if role in user_roles:
+            return True
+        if role in covered:
+            from .api.approver_away import covering_for_doc
+
+            ref = doc if isinstance(doc, Document) else frappe.get_doc(doc_type, doc.get("name"))
+            return bool(covering_for_doc(user, role, ref))
+        return False
+
     for t in transitions:
         if t.get("use_approver_matrix"):
             if not doc_owner:
@@ -539,11 +563,10 @@ def get_allowed_transitions_for_user(
                     allowed.append(t)
             else:
                 # No matrix entry → fall back to the configured role
-                fallback = t.get("matrix_fallback_role")
-                if fallback and fallback in user_roles:
+                if _holds(t.get("matrix_fallback_role")):
                     allowed.append(t)
 
-        elif t.approver_type == "Role" and t.allowed in user_roles:
+        elif t.approver_type == "Role" and _holds(t.allowed):
             allowed.append(t)
         elif t.approver_type == "User" and t.allowed == user:
             allowed.append(t)
@@ -713,6 +736,10 @@ def apply_workflow(doc, action: str, comment: str = None, priority: str = None):
     doc.flags.pm_workflow_action = action
     doc.flags.pm_workflow_comment = comment
 
+    # read before the move: who raised it, and what status it had, decide the initiator's notice
+    old_docstatus = int(doc.docstatus or 0)
+    submitter_before = get_original_submitter(doc) or doc.owner
+
     _update_docstatus(doc, new_docstatus)
 
     if is_return:
@@ -731,6 +758,9 @@ def apply_workflow(doc, action: str, comment: str = None, priority: str = None):
         submitter = get_original_submitter(doc) or doc.owner
         if submitter and submitter != user:
             _notify_return_for_correction(doc, submitter, user, comment)
+            from .api.approval_outcome import notify_returned_by_email
+
+            notify_returned_by_email(doc, submitter, user, comment)
     else:
         color_map = {
             0: {"bg": "#fff3cd", "border": "#ffc107", "text": "#856404", "icon": "⊙"},
@@ -751,6 +781,14 @@ def apply_workflow(doc, action: str, comment: str = None, priority: str = None):
             )
 
     doc.add_comment("Workflow", comment_html)
+
+    if not is_return:
+        # Reject, final approval and cancellation always reach the person who raised it; the
+        # steps in between only when PM Settings asks. Never stops the move itself.
+        from .api.approval_outcome import notify_initiator
+
+        notify_initiator(doc, action, comment, current_state, next_state, old_docstatus, user,
+                         submitter_before)
     return doc
 
 
@@ -926,6 +964,10 @@ def get_pending_workflow_action(doctype: str, docname: str) -> dict | None:
     Return the pending PM Workflow Action for a document, including the
     resolved approver name (useful for showing in the form UI).
     """
+    # it names people: only for somebody who may open the document anyway
+    if not (doctype and docname) or not frappe.has_permission(doctype, "read", doc=docname):
+        return None
+
     action = frappe.db.get_value(
         "PM Workflow Action",
         {"reference_doctype": doctype, "reference_name": docname, "status": "Open"},
@@ -945,6 +987,23 @@ def get_pending_workflow_action(doctype: str, docname: str) -> dict | None:
         filters={"parent": action.name, "approver_type": "Role"},
         pluck="approver",
     )
+
+    # Who, by name: the named approver, or each role's holders who may open this document
+    # ("any of N" past three). `no_eligible_approver` when nobody can act -- the document is
+    # waiting on no one. Cached briefly: the banner is drawn on every refresh of the form.
+    try:
+        cache_key = "pm_banner_who::%s::%s" % (action.name, frappe.db.get_value(doctype, docname, "modified"))
+        who = frappe.cache().get_value(cache_key)
+        if who is None:
+            from .api.approval_requests import approver_picture, describe_picture
+
+            picture = approver_picture(action, frappe.get_doc(doctype, docname))
+            who = {"holders_text": describe_picture(picture),
+                   "no_eligible_approver": not picture["eligible"]}
+            frappe.cache().set_value(cache_key, who, expires_in_sec=300)
+        action.update(who)
+    except Exception:
+        frappe.clear_last_message()
 
     return action
 

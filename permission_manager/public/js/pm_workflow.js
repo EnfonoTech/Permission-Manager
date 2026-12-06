@@ -238,10 +238,12 @@ function _apply_transitions(frm, transitions, current_state, ticket) {
 // ─── Pending approver info + reassign ────────────────────────────────────────
 
 function _load_pending_approver_info(frm, ticket) {
-	// A submitted or cancelled document has nobody pending on it. Take the banner down rather
-	// than returning early — it is the reason an approved invoice still read
-	// "Pending approval from: Purchase User" until the page was reloaded.
-	if (frm.doc.docstatus !== 0) {
+	// A cancelled document has nobody pending on it. Take the banner down rather than returning
+	// early — it is the reason an approved invoice still read "Pending approval from: Purchase
+	// User" until the page was reloaded. A SUBMITTED document can still be waiting (a
+	// cancellation request is approved on a submitted document), so it asks the server like a
+	// draft does; the server answers nothing when no approval is open.
+	if (frm.doc.docstatus === 2) {
 		_pm_clear_approver_banner();
 		frm.remove_custom_button(__("Reassign Approver"), __("Workflow"));
 		return;
@@ -264,8 +266,12 @@ function _load_pending_approver_info(frm, ticket) {
 			const assigned_name = action.assigned_to_name || (assigned_to || "").split("@")[0];
 			const pending_roles = action.pending_roles || [];
 
-			// Show role(s) when the workflow is role-based; fall back to user name for direct assignments.
-			const display_name = pending_roles.length ? pending_roles.join(", ") : assigned_name;
+			// People by name where the server could work them out ("PO Approver: Sara, Omar",
+			// "HO Accounts: any of 7"); otherwise the role(s), or the named approver.
+			const stuck = !!action.no_eligible_approver;
+			const display_name = stuck
+				? __("nobody can act on it — contact your System Manager")
+				: action.holders_text || (pending_roles.length ? pending_roles.join(", ") : assigned_name);
 
 			if (display_name) {
 				// re-stamped with the document it describes: a banner left behind by another
@@ -274,14 +280,15 @@ function _load_pending_approver_info(frm, ticket) {
 				if (!$existing.length) {
 					_pm_clear_approver_banner();
 					const $info = $(`
-						<div class="pm-approver-info" data-pm-doc="${frappe.utils.escape_html(frm.doc.name)}">
-							${frappe.utils.icon("users", "xs")}
+						<div class="pm-approver-info${stuck ? " pm-approver-stuck" : ""}" data-pm-doc="${frappe.utils.escape_html(frm.doc.name)}">
+							${frappe.utils.icon(stuck ? "alert" : "users", "xs")}
 							<span>${__("Pending approval from:")}</span>
 							<strong class="pm-approver-name">${frappe.utils.escape_html(display_name)}</strong>
 						</div>
 					`);
 					frm.$wrapper.find(".page-head").after($info);
 				} else {
+					$existing.toggleClass("pm-approver-stuck", stuck);
 					$existing.find(".pm-approver-name").text(display_name);
 				}
 			}
@@ -451,11 +458,14 @@ function _open_comment_dialog(frm, transition) {
 		title: __("Workflow Action: {0}", [transition.action]),
 		fields: [
 			{
+				// Blank by default: the next step keeps the priority its workflow configures.
+				// Pre-filling Medium overwrote that on every approval.
 				fieldtype: "Select",
 				fieldname: "priority",
 				label: __("Priority"),
-				options: ["Low", "Medium", "High", "Critical"].join("\n"),
-				default: "Medium",
+				options: ["", "Low", "Medium", "High", "Critical"].join("\n"),
+				default: "",
+				description: __("Leave blank to keep the priority the workflow sets for the next step."),
 			},
 			{
 				fieldtype: "Small Text",
@@ -489,7 +499,7 @@ function _apply_workflow_with_comment(frm, action, comment, priority) {
 			doc: frm.doc,
 			action: action,
 			comment: comment || "",
-			priority: priority || "Medium",
+			priority: priority || "",
 		},
 		callback(r) {
 			frappe.dom.unfreeze();

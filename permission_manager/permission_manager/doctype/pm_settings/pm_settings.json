@@ -19,7 +19,8 @@
   "allow_amendment_on_original_date",
   "backdate_rules",
   "approvals_page_section",
-  "show_colleague_approvals"
+  "show_colleague_approvals",
+  "notify_initiator_each_step"
  ],
  "fields": [
   {
@@ -129,11 +130,18 @@
    "fieldtype": "Table MultiSelect",
    "label": "Applies To These Documents",
    "options": "PM Backdate Doctype"
+  },
+  {
+   "default": "0",
+   "description": "Also tell the person who raised a document each time an approver moves it on. They are always told when it is rejected, finally approved or cancelled.",
+   "fieldname": "notify_initiator_each_step",
+   "fieldtype": "Check",
+   "label": "Notify the Initiator at Every Step"
   }
  ],
  "issingle": 1,
  "links": [],
- "modified": "2026-10-10 12:00:00.000000",
+ "modified": "2026-12-06 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "Permission Manager",
  "name": "PM Settings",

@@ -164,6 +164,17 @@ def process_workflow_actions(doc, state):
 
     # Close Open AND Forwarded actions from previous states, stamp who triggered the transition.
     _WA = DocType("PM Workflow Action")
+    # read first, so the other holders of the queue can be told their row is gone
+    closing = frappe.get_all(
+        "PM Workflow Action",
+        filters={
+            "reference_doctype": doc.get("doctype"),
+            "reference_name": doc.get("name"),
+            "status": ["in", ["Open", "Forwarded"]],
+            "workflow_state": ["!=", current_state],
+        },
+        fields=["name", "assigned_to", "workflow_state"],
+    )
     (
         frappe.qb.update(_WA)
         .set(_WA.status, "Completed")
@@ -175,6 +186,11 @@ def process_workflow_actions(doc, state):
             & (_WA.workflow_state != current_state)
         )
     ).run()
+
+    if closing:
+        from ...api.approval_outcome import queue_actions_closed
+
+        queue_actions_closed(doc.get("doctype"), doc.get("name"), closing, frappe.session.user)
 
     if is_workflow_action_already_created(doc):
         return
@@ -812,6 +828,18 @@ def forward_workflow_action(action_name, to_user, comment="", return_to_originat
     to_user_exists = frappe.db.exists("User", to_user)
     if not to_user_exists:
         frappe.throw(_("User {0} not found.").format(to_user))
+    if not frappe.db.get_value("User", {"name": to_user, "enabled": 1}, "name"):
+        frappe.throw(_("User {0} is disabled.").format(to_user))
+    if to_user == frappe.session.user:
+        frappe.throw(_("Forward it to somebody else."))
+    # An ad-hoc approver acts by opening the document; one who may not read it would hold an
+    # approval nobody can complete, and the forward would leave the document stranded.
+    if not frappe.has_permission(action.reference_doctype, "read",
+                                 doc=action.reference_name, user=to_user):
+        frappe.throw(_("{0} cannot open {1} {2}, so they could not act on it. Choose somebody "
+                       "who has access.").format(frappe.utils.get_fullname(to_user),
+                                                 _(action.reference_doctype), action.reference_name),
+                     title=_("No access"))
 
     # Mark the original action as Forwarded
     frappe.db.set_value("PM Workflow Action", action_name, {

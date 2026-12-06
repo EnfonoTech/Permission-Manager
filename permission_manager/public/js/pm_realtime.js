@@ -143,6 +143,16 @@ if (_pm_bc) {
 // inside $(document).ready.  frappe.realtime.on() silently does nothing when
 // this.socket is null, so we must wait until the socket object exists.
 
+// Somebody else handled an approval this user could also see (a shared role queue): drop the
+// row from an open approvals page at once, instead of leaving it to fail when clicked.
+function _handle_action_closed(data) {
+    var inbox_page = frappe.pages && frappe.pages["pm-approval-inbox"];
+    var inbox = inbox_page && inbox_page.approval_inbox;
+    if (inbox && typeof inbox.drop_handled === "function" && data && data.doctype && data.docname) {
+        inbox.drop_handled(data.doctype, data.docname, data.by, data.states);
+    }
+}
+
 (function _setup_realtime(attempt) {
     try {
         if (frappe.realtime && frappe.realtime.socket) {
@@ -151,6 +161,9 @@ if (_pm_bc) {
                     if (_pm_bc) _pm_bc.postMessage(data);
                     _handle_approval_event(data);
                 } catch (_) {}
+            });
+            frappe.realtime.on("pm_approval_action_closed", function (data) {
+                try { _handle_action_closed(data); } catch (_) {}
             });
             return; // listener registered — stop retrying
         }
