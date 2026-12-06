@@ -850,94 +850,100 @@ export class ApprovalInbox {
     // ── Approval chain ────────────────────────────────────────────────────────
     // Drawn per document, not per workflow: these chains fork on the document itself.
     _load_lifecycle($life, item, opts) {
-        opts = opts || {};
         $life.html(`<div class="ps-ai-life-loading text-muted">${__("Loading approval chain…")}</div>`);
-
         frappe.call({
             method: API + "approvals.get_document_lifecycle",
             args: { doctype: item.doctype, docname: item.docname },
-            callback: (r) => {
-                const d = (r && r.message) || {};
-                const chain = d.chain || [];
-                if (!chain.length) {
-                    $life.html(`<div class="text-muted">${__("No approval chain for this document.")}</div>`);
-                    return;
-                }
-
-                let steps = "";
-                chain.forEach((ph, i) => {
-                    const cls = `ps-ai-ph ps-ai-ph-${ph.status}`;
-                    const dot = ph.status === "done" ? "✓" : ph.status === "current" ? "●" : "○";
-                    const who = ph.by
-                        ? `<span class="ps-ai-ph-by">${esc(ph.by)}</span>`
-                        : (ph.roles || []).length
-                            ? `<span class="ps-ai-ph-role">${esc(ph.roles.join(" / "))}</span>`
-                            : "";
-                    steps += `<div class="${cls}" title="${esc(ph.state)}">
-                            <div class="ps-ai-ph-dot">${dot}</div>
-                            <div class="ps-ai-ph-label">${esc(ph.state)}</div>
-                            ${who}
-                        </div>`;
-                    if (i < chain.length - 1) steps += `<div class="ps-ai-ph-link"></div>`;
-                });
-
-                let holders = "";
-                const roles = d.roles || [];
-                if (roles.length) {
-                    const total = roles.reduce((n, r) => n + (r.count || 0), 0);
-                    const names = roles.map((r) => `
-                        <div class="ps-ai-who-role">
-                            <div class="ps-ai-who-role-name">${esc(r.role)} <span class="text-muted">(${r.count})</span></div>
-                            ${(r.users || []).length
-                                ? (r.users || []).map((u) =>
-                                    `<div class="ps-ai-who-user" title="${esc(u.user)}">${esc(u.full_name)}</div>`).join("")
-                                : `<div class="ps-ai-who-user text-muted">${__("nobody holds this role")}</div>`}
-                        </div>`).join("");
-                    holders = `
-                        <div class="ps-ai-who">
-                            <div class="ps-ai-who-toggle" role="button" tabindex="0">
-                                <span class="ps-ai-who-caret">▸</span>
-                                ${__("Who can act now")} <span class="text-muted">(${total})</span>
-                            </div>
-                            <div class="ps-ai-who-body" style="display:none">${names}</div>
-                        </div>`;
-                }
-
-                let trail = "";
-                const events = d.events || [];
-                if (events.length) {
-                    const lines = events.map((ev) => `
-                        <div class="ps-ai-ev">
-                            <span class="ps-ai-ev-dot">✓</span>
-                            <span class="ps-ai-ev-who">${esc(ev.by || ev.user || __("Unknown"))}</span>
-                            ${ev.role ? `<span class="ps-ai-ev-role">${esc(ev.role)}</span>` : ""}
-                            <span class="ps-ai-ev-state">${esc(ev.state || __("Draft"))}
-                                <span class="ps-ai-ev-arrow">→</span>
-                                <b>${esc(ev.to_state || "")}</b></span>
-                            <span class="ps-ai-ev-on">${esc(ev.on || "")}</span>
-                        </div>`).join("");
-                    const open_by_default = !!opts.history;
-                    trail = `
-                        <div class="ps-ai-who ps-ai-trail">
-                            <div class="ps-ai-who-toggle" role="button" tabindex="0">
-                                <span class="ps-ai-who-caret">${open_by_default ? "▾" : "▸"}</span>
-                                ${__("What happened, in order")} <span class="text-muted">(${events.length})</span>
-                            </div>
-                            <div class="ps-ai-who-body" style="display:${open_by_default ? "block" : "none"}">${lines}</div>
-                        </div>`;
-                }
-
-                $life.html(`<div class="ps-ai-life-chain">${steps}</div>${trail}${holders}`);
-                $life.find(".ps-ai-who-toggle").on("click keypress", function (e) {
-                    if (e.type === "keypress" && e.which !== 13 && e.which !== 32) return;
-                    const $b = $(this).siblings(".ps-ai-who-body");
-                    $b.toggle();
-                    $(this).find(".ps-ai-who-caret").text($b.is(":visible") ? "▾" : "▸");
-                });
-            },
+            callback: (r) => this._paint_lifecycle($life, (r && r.message) || {}, opts),
             error: () => {
                 $life.html(`<div class="text-muted">${__("Could not load the approval chain.")}</div>`);
             },
+        });
+    }
+
+    // The chain on one line (✓ done — ● where it is — ○ still to come), then three one-line
+    // toggles: what happened, in order; who can act now; everyone on this chain.
+    _paint_lifecycle($life, d, opts) {
+        opts = opts || {};
+        const chain = d.chain || [];
+        if (!chain.length) {
+            $life.html(`<div class="text-muted">${__("No approval chain for this document.")}</div>`);
+            return;
+        }
+
+        let steps = "";
+        chain.forEach((ph, i) => {
+            const cls = `ps-ai-ph ps-ai-ph-${ph.status}`;
+            const dot = ph.status === "done" ? "✓" : ph.status === "current" ? "●" : "○";
+            const who = ph.by
+                ? `<span class="ps-ai-ph-by">${esc(ph.by)}</span>`
+                : (ph.roles || []).length
+                    ? `<span class="ps-ai-ph-role">${esc(ph.roles.join(" / "))}</span>`
+                    : "";
+            steps += `<div class="${cls}" title="${esc(ph.state)}">
+                    <div class="ps-ai-ph-dot">${dot}</div>
+                    <div class="ps-ai-ph-label">${esc(ph.state)}</div>
+                    ${who}
+                </div>`;
+            if (i < chain.length - 1) steps += `<div class="ps-ai-ph-link"></div>`;
+        });
+
+        const toggle = (label, count, body, open) => `
+            <div class="ps-ai-who">
+                <div class="ps-ai-who-toggle" role="button" tabindex="0">
+                    <span class="ps-ai-who-caret">${open ? "▾" : "▸"}</span>
+                    ${label} <span class="text-muted">(${count})</span>
+                </div>
+                <div class="ps-ai-who-body" style="display:${open ? "block" : "none"}">${body}</div>
+            </div>`;
+        const names = (users) => (users || []).map((u) => esc(u.full_name)).join(", ");
+
+        let trail = "";
+        const events = d.events || [];
+        if (events.length) {
+            trail = toggle(__("What happened, in order"), events.length, events.map((ev) => `
+                <div class="ps-ai-ev">
+                    <span class="ps-ai-ev-dot">✓</span>
+                    <span class="ps-ai-ev-who">${esc(ev.by || ev.user || __("Unknown"))}</span>
+                    ${ev.role ? `<span class="ps-ai-ev-role">${esc(ev.role)}</span>` : ""}
+                    <span class="ps-ai-ev-state">${esc(ev.state || __("Draft"))}
+                        <span class="ps-ai-ev-arrow">→</span>
+                        <b>${esc(ev.to_state || "")}</b></span>
+                    <span class="ps-ai-ev-on">${esc(ev.on || "")}</span>
+                </div>`).join(""), !!opts.history);
+        }
+
+        let holders = "";
+        const roles = d.roles || [];
+        if (roles.length) {
+            const total = roles.reduce((n, r) => n + (r.count || 0), 0);
+            holders = toggle(__("Who can act now"), total, roles.map((r) => `
+                <div class="ps-ai-who-line"><b>${esc(r.role)}</b> <span class="text-muted">(${r.count})</span> ${
+                    (r.users || []).length ? names(r.users) : `<span class="text-muted">${__("nobody holds this role")}</span>`}</div>`
+            ).join(""), false);
+        }
+
+        // every step's people, not only the step it is at: who raises it, who approves after
+        let everyone = "";
+        const later = chain.filter((ph) => ph.status !== "current" && ((ph.holders || []).length || ph.by));
+        if (later.length) {
+            everyone = toggle(__("Everyone on this chain"), chain.length, chain.map((ph) => {
+                const tag = ph.status === "done" ? __("done") : ph.status === "current" ? __("now") : __("next");
+                const people = ph.status === "done" && ph.by
+                    ? __("by {0}", [esc(ph.by)])
+                    : (ph.holders || []).map((h) => `<b>${esc(h.role)}</b> <span class="text-muted">(${h.count})</span> ${names(h.users)}`).join("; ");
+                return `<div class="ps-ai-who-line"><span class="ps-ai-who-tag">${tag}</span> <b>${esc(ph.state)}</b>${
+                    people ? " · " + people : ""}</div>`;
+            }).join(""), false);
+        }
+
+        $life.html(`<div class="ps-ai-life-chain">${steps}</div>${trail}${holders}${everyone}`);
+        $life.find(".ps-ai-who-toggle").on("click keypress", function (e) {
+            if (e.type === "keypress" && e.which !== 13 && e.which !== 32) return;
+            e.stopPropagation();
+            const $b = $(this).siblings(".ps-ai-who-body");
+            $b.toggle();
+            $(this).find(".ps-ai-who-caret").text($b.is(":visible") ? "▾" : "▸");
         });
     }
 
@@ -976,71 +982,8 @@ export class ApprovalInbox {
                     </div>` : ""}
                 </div>`;
 
-            // approval chain as steps; the current one opens who can act now
-            const chain = L.chain || [];
-            if (chain.length) {
-                const holders = (L.roles || []).reduce((n, r) => n + (r.count || 0), 0);
-                html += `<div class="ps-ai-steps-row">${chain.map((ph, i) => {
-                    const tone = ph.status === "done" ? "is-ok" : ph.status === "current" ? "is-warning" : "is-muted";
-                    const who = ph.status === "done" ? (ph.by ? " · " + esc(ph.by) : "")
-                        : ph.status === "current" ? ((ph.roles || []).length ? " · " + esc(ph.roles.join(" / ")) : "")
-                            + (holders ? ` (${holders})` : "") : "";
-                    const icon = ph.status === "done" ? "✓ " : ph.status === "current" ? "● " : "";
-                    return `${i ? `<span class="ps-ai-step-arrow">→</span>` : ""}<span class="ps-ai-pill ps-ai-step ${tone}${
-                        ph.status === "current" && holders ? " is-clickable" : ""}">${icon}${esc(ph.state)}${who}</span>`;
-                }).join("")}</div>`;
-            }
-
-            // who is on this chain, step by step (who raised it, who can act now, who comes after)
-            // beside what happened, in order
-            const person = (u) => `<span class="ps-ai-person" title="${esc(u.user)}"><span class="ps-ai-avatar">${
-                initials(u.full_name)}</span>${esc(u.full_name)}</span>`;
-            const people_html = (groups) => {
-                const all = [];
-                (groups || []).forEach((g) => (g.users || []).forEach((u) => all.push(u)));
-                if (!all.length) return `<span class="ps-ai-dim">${__("nobody holds this role")}</span>`;
-                const SHOW = 6;
-                return all.slice(0, SHOW).map(person).join("")
-                    + (all.length > SHOW ? `<button class="ps-ai-more-people" data-more="${esc(JSON.stringify(
-                        all.slice(SHOW).map((u) => ({ user: u.user, full_name: u.full_name }))))}">+${all.length - SHOW} ${__("more")}</button>` : "");
-            };
-            const steps_html = chain.map((ph) => {
-                const tone = ph.status === "done" ? "is-ok" : ph.status === "current" ? "is-warning" : "is-muted";
-                const label = ph.status === "done" ? __("Done") : ph.status === "current" ? __("Can act now") : __("Next");
-                const roles = (ph.roles || []).join(" / ");
-                return `<div class="ps-ai-chain-step ${ph.status === "current" ? "is-current" : ""}">
-                    <div class="ps-ai-chain-head">
-                        <span class="ps-ai-pill ${tone}">${label}</span>
-                        <b>${esc(ph.state)}</b>
-                        ${roles ? `<span class="ps-ai-dim">${esc(roles)}</span>` : ""}
-                    </div>
-                    <div class="ps-ai-people">${ph.status === "done" && ph.by
-                        ? `<span class="ps-ai-dim">${__("by")}</span> ${person({ user: "", full_name: ph.by })}`
-                        : (ph.holders || []).length ? people_html(ph.holders)
-                        : `<span class="ps-ai-dim">${ph.final ? __("end of the chain") : "—"}</span>`}</div>
-                </div>`;
-            }).join("");
-            const events = L.events || [];
-            const events_html = events.length
-                ? events.map((ev) => `<div class="ps-ai-act">
-                        <span class="ps-ai-avatar">${initials(ev.by || ev.user)}</span>
-                        <div class="ps-ai-act-main"><b>${esc(ev.by || ev.user || __("Unknown"))}</b>
-                            <span class="ps-ai-dim">${esc(ev.state || __("Draft"))} → </span><b>${esc(ev.to_state || "")}</b></div>
-                        <span class="ps-ai-dim ps-ai-act-on">${esc(ev.on || "")}</span>
-                    </div>`).join("")
-                : `<div class="ps-ai-dim">${__("Nothing has moved yet.")}</div>`;
-            if (chain.length) {
-                html += `<div class="ps-ai-two">
-                    <div class="ps-ai-dsection">
-                        <div class="ps-ai-dsection-title">${__("Who is on this chain")}</div>
-                        <div class="ps-ai-chain-list">${steps_html}</div>
-                    </div>
-                    <div class="ps-ai-dsection">
-                        <div class="ps-ai-dsection-title">${__("What happened, in order")} <span class="ps-ai-count">${events.length}</span></div>
-                        <div class="ps-ai-activity">${events_html}</div>
-                    </div>
-                </div>`;
-            }
+            // the chain on one line and its toggles, as before
+            html += `<div class="ps-ai-life ps-ai-dlife"></div>`;
 
             // key facts
             if ((P.facts || []).length) {
@@ -1052,28 +995,6 @@ export class ApprovalInbox {
             (P.notes || []).forEach((n) => {
                 html += `<div class="ps-ai-note"><div class="ps-ai-dlabel">${esc(n.label)}</div><div class="ps-ai-note-text">${esc(n.text)}</div></div>`;
             });
-
-            // the lines, with taxes and the total underneath
-            const lines = P.lines;
-            if (lines && (lines.rows || []).length) {
-                const cols = lines.columns || [];
-                const num = (i) => (cols[i] && cols[i].numeric ? " is-num" : "");
-                const more = lines.total_rows - lines.rows.length;
-                html += `<div class="ps-ai-dsection">
-                    <div class="ps-ai-dsection-title">${esc(lines.label)} <span class="ps-ai-count">${lines.total_rows}</span></div>
-                    <div class="ps-ai-lines-wrap"><table class="ps-ai-lines">
-                        <thead><tr>${cols.map((c, i) => `<th class="${num(i)}">${esc(c.label)}</th>`).join("")}</tr></thead>
-                        <tbody>${lines.rows.map((row) => `<tr>${row.map((v, i) => `<td class="${num(i)}">${esc(v)}</td>`).join("")}</tr>`).join("")}</tbody>
-                        ${(P.summary || []).length ? `<tfoot>${P.summary.map((s) => `
-                            <tr class="${s.strong ? "is-strong" : ""}"><td colspan="${Math.max(cols.length - 1, 1)}">${esc(s.label)}</td>
-                            <td class="is-num">${esc(s.value)}</td></tr>`).join("")}</tfoot>` : ""}
-                    </table></div>
-                    ${more > 0 ? `<div class="ps-ai-dim ps-ai-more-lines">${__("and {0} more — open the document for every line", [more])}</div>` : ""}
-                </div>`;
-            } else if ((P.summary || []).length) {
-                html += `<div class="ps-ai-dsection"><table class="ps-ai-lines"><tfoot>${P.summary.map((s) => `
-                    <tr class="${s.strong ? "is-strong" : ""}"><td>${esc(s.label)}</td><td class="is-num">${esc(s.value)}</td></tr>`).join("")}</tfoot></table></div>`;
-            }
 
             // files as cards: type, name, size; view in a new tab or download
             const files = P.attachments || [];
@@ -1098,10 +1019,12 @@ export class ApprovalInbox {
             </div>`;
 
             // latest activity: comments and workflow notes
-            if ((P.comments || []).length) {
+            const comments = (P.comments || []).filter((c) =>
+                !(c.type === "Workflow" && /Moved to/.test(c.text) && !/(Note|Reason):/.test(c.text)));
+            if (comments.length) {
                 html += `<div class="ps-ai-dsection">
                     <div class="ps-ai-dsection-title">${__("Activity")}</div>
-                    <div class="ps-ai-activity">${P.comments.map((c) => `
+                    <div class="ps-ai-activity">${comments.map((c) => `
                         <div class="ps-ai-act">
                             <span class="ps-ai-avatar">${initials(c.by)}</span>
                             <div class="ps-ai-act-main"><b>${esc(c.by)}</b> <span class="ps-ai-act-text">${esc(c.text)}</span></div>
@@ -1112,18 +1035,7 @@ export class ApprovalInbox {
 
             html += `<div class="ps-ai-dfoot"><a href="${esc(item.doc_url)}" target="_blank">${__("Open {0}", [esc(item.docname)])} →</a></div>`;
             $box.html(`<div class="ps-ai-dcard">${html}</div>`);
-            $box.find(".ps-ai-step.is-clickable").on("click", (e) => {
-                e.stopPropagation();
-                const $c = $box.find(".ps-ai-chain-step.is-current");
-                if ($c.length) $c[0].scrollIntoView({ block: "nearest", behavior: "smooth" });
-            });
-            $box.find(".ps-ai-more-people").on("click", (e) => {
-                e.stopPropagation();
-                const $b = $(e.currentTarget);
-                let rest = [];
-                try { rest = JSON.parse($b.attr("data-more") || "[]"); } catch (err) { rest = []; }
-                $b.replaceWith(rest.map(person).join(""));
-            });
+            this._paint_lifecycle($box.find(".ps-ai-dlife"), L, {});
         });
     }
 

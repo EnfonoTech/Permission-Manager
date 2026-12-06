@@ -401,3 +401,10 @@ tr.is-open .ps-ai-chev { transform: rotate(90deg); }
     .ps-ai-two { grid-template-columns: 1fr; gap: 0; }
     .ps-ai-sec-note { display: none; }
 }
+
+/* detail: the chain on one line with its toggles, compact like the earlier design */
+.ps-ai-dcard .ps-ai-dlife { margin: 14px 0 0; padding: 12px 14px; border-radius: 10px; background: var(--ai-soft, #f4f5f6); }
+.ps-ai-dcard .ps-ai-dlife .ps-ai-life-chain { margin-bottom: 6px; }
+.ps-ai-dcard .ps-ai-dlife .ps-ai-who { border-top: 1px solid var(--ai-line, #e5e7eb); padding: 6px 0 0; margin-top: 6px; }
+.ps-ai-who-line { font-size: 12px; padding: 2px 0; line-height: 1.5; }
+.ps-ai-who-tag { display: inline-block; min-width: 36px; font-size: 11px; color: var(--ai-muted, #6b7280); }
