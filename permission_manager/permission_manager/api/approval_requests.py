@@ -677,15 +677,19 @@ def get_upcoming_approvals() -> list:
         order_by="idx asc",
     )
     sent_back = sent_back_states()
-    first_state = {}
-    for row in frappe.get_all("PM Workflow Document State", filters={"parent": ["in", list(by_wf)], "idx": 1},
-                              fields=["parent", "state"]):
-        first_state[row.parent] = row.state
+    first_state, optional = {}, {}
+    for row in frappe.get_all("PM Workflow Document State", filters={"parent": ["in", list(by_wf)]},
+                              fields=["parent", "state", "idx", "is_optional_state"], order_by="idx asc"):
+        first_state.setdefault(row.parent, row.state)
+        optional[(row.parent, row.state)] = cint(row.is_optional_state)
 
     mine: dict = {}       # workflow -> states where this user may act
     forward: dict = {}    # workflow -> transitions that move a document on
     for t in transitions:
-        if (t.approver_type == "Role" and t.allowed in roles) or (t.approver_type == "User" and t.allowed == user):
+        # a step of mine is one where the engine would put an approval in my inbox: a transition I
+        # may perform into a state that is not optional (actions are created for exactly those)
+        if ((t.approver_type == "Role" and t.allowed in roles) or (t.approver_type == "User" and t.allowed == user)) \
+                and t.next_state and not optional.get((t.parent, t.next_state)):
             mine.setdefault(t.parent, set()).add(t.state)
         wf_doctype = by_wf[t.parent].document_type
         backwards = (
@@ -728,7 +732,9 @@ def get_upcoming_approvals() -> list:
     # state is an unsent draft, with its author until it is sent
     candidates = {k: a for k, a in first_per_doc.items()
                   if not any(a.workflow_state in mine.get(n, set()) for n in wf_of_doctype.get(k[0], []))
-                  and not any(a.workflow_state == first_state.get(n) for n in wf_of_doctype.get(k[0], []))}
+                  and not any(a.workflow_state == first_state.get(n) for n in wf_of_doctype.get(k[0], []))
+                  # sent back: with its author, not on its way to anybody
+                  and a.workflow_state not in sent_back.get(k[0], set())}
     if not candidates:
         return []
     openable = _documents_user_can_open(list(candidates))
