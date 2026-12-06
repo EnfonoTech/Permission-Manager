@@ -647,7 +647,7 @@ export class ApprovalInbox {
                 <td class="ps-ai-col-wait" data-label="${__("Waiting")}"
                     title="${__("With you since {0}", [esc(item.waiting_since || item.date)])}">
                     <span class="ps-ai-wait ${wait_cls}">${waiting}d</span>
-                    ${doc_days > waiting ? `<div class="ps-ai-sub" title="${__("Raised {0}", [esc(item.date)])}">${
+                    ${doc_days - waiting >= 3 ? `<div class="ps-ai-sub" title="${__("Raised {0}", [esc(item.date)])}">${
                         __("raised {0}d ago", [doc_days])}</div>` : ""}
                 </td>
                 <td class="ps-ai-col-doc" data-label="${__("Document")}">
@@ -1426,7 +1426,7 @@ export class ApprovalInbox {
                         <td class="ps-ai-col-wait" data-label="${__("Waiting")}"
                             title="${__("At this stage since {0}", [esc(row.waiting_since)])}">
                             <span class="ps-ai-wait ${wait_cls}">${row.waiting_days}d</span>
-                            ${row.doc_days > row.waiting_days ? `<div class="ps-ai-sub">${__("raised {0}d ago", [row.doc_days])}</div>` : ""}
+                            ${row.doc_days - row.waiting_days >= 3 ? `<div class="ps-ai-sub">${__("raised {0}d ago", [row.doc_days])}</div>` : ""}
                         </td>
                         <td class="ps-ai-col-doc" data-label="${__("Document")}">
                             <div class="ps-ai-doc-line"><span class="ps-ai-chev">›</span>

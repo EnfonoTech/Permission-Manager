@@ -133,9 +133,9 @@
 
 /* filters panel and chips */
 .ps-ai-filter-panel { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 16px 0; }
-.ps-ai-filter-panel .form-control { width: auto; min-width: 150px; height: 30px; font-size: 13px; }
+.ps-ai-filter-panel .form-control { width: 180px; height: 30px; font-size: 13px; text-overflow: ellipsis; }
 .ps-ai-filter-panel .ps-ai-date-range { display: flex; align-items: center; gap: 4px; }
-.ps-ai-filter-panel .ps-ai-date-range .form-control { min-width: 130px; }
+.ps-ai-filter-panel .ps-ai-date-range .form-control { width: 140px; }
 .ps-ai-date-sep { color: var(--text-muted); }
 .ps-ai-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 10px 16px 0; }
 .ps-ai-chip {
@@ -224,6 +224,7 @@
 .ps-ai-min .ps-ai-col-actions { width: 1%; white-space: nowrap; }
 
 .ps-ai-wait { font-weight: 500; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.ps-ai-min .ps-ai-col-wait .ps-ai-sub { white-space: nowrap; }
 .ps-ai-wait.is-due { color: var(--ps-ai-due); }
 .ps-ai-wait.is-late { color: var(--ps-ai-late); }
 .ps-ai-min .ps-ai-sub { font-size: 12px; color: var(--text-muted); margin-top: 2px; line-height: 1.35; }
@@ -233,7 +234,6 @@
 .ps-ai-min .ps-ai-table td.ps-ai-col-actions,
 .ps-ai-min .ps-ai-table th.ps-ai-col-actions {
     position: sticky; right: 0; z-index: 1; background: var(--fg-color);
-    box-shadow: -10px 0 10px -10px rgba(0, 0, 0, 0.12);
 }
 .ps-ai-min .ps-ai-table th.ps-ai-col-actions { z-index: 2; }
 .ps-ai-chev { display: inline-block; width: 8px; color: var(--text-muted); transition: transform .15s ease; }
@@ -289,7 +289,8 @@ tr.is-open .ps-ai-chev { transform: rotate(90deg); }
     .ps-ai-search-wrap { flex: 1; }
     .ps-ai-min .ps-ai-toolbar .ps-ai-search { width: 100%; }
     .ps-ai-btn-text { display: none; }
-    .ps-ai-filter-panel .form-control { flex: 1 1 45%; min-width: 0; }
+    .ps-ai-filter-panel .form-control, .ps-ai-filter-panel .ps-ai-date-range .form-control { flex: 1 1 45%; width: auto; min-width: 0; }
+    .ps-ai-filter-panel .ps-ai-date-range { flex: 1 1 100%; }
     .ps-ai-min .ps-ai-nav-tabs { overflow-x: auto; white-space: nowrap; flex-wrap: nowrap; }
 
     .ps-ai-min .ps-ai-table thead { display: none; }
