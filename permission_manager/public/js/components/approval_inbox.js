@@ -124,8 +124,21 @@ export class ApprovalInbox {
 
                 <div class="ps-ai-toolbar">
                     <div class="ps-ai-toolbar-left">
-                        <span class="ps-ai-title">${__("My Approvals")}</span>
-                        <span class="ps-ai-total-badge" style="display:none"></span>
+                        <div class="ps-ai-nav-tabs">
+                            <button class="ps-ai-nav-tab active" data-tab="pending">${__("Pending")}
+                                <span class="ps-ai-total-badge" style="display:none"></span></button>
+                            <button class="ps-ai-nav-tab" data-tab="requests"
+                                    title="${__("Documents you raised that are still waiting on an approver")}">${__("My Requests")}
+                                <span class="ps-ai-requests-badge" style="display:none"></span></button>
+                            <button class="ps-ai-nav-tab" data-tab="sent_back">${__("Sent Back")}
+                                <span class="ps-ai-sentback-badge" style="display:none"></span></button>
+                            <button class="ps-ai-nav-tab" data-tab="history">${__("History")}</button>
+                            <button class="ps-ai-nav-tab ps-ai-team-tab" data-tab="team" style="display:none"
+                                    title="${__("Documents raised by people who report to you")}">${__("My Team")}</button>
+                            <button class="ps-ai-nav-tab ps-ai-colleagues-tab" data-tab="colleagues" style="display:none"
+                                    title="${__("Approvals done by others who hold one of your approver roles")}">${__("Colleagues")}</button>
+                            <button class="ps-ai-nav-tab" data-tab="analytics">${__("Analytics")}</button>
+                        </div>
                     </div>
                     <div class="ps-ai-toolbar-right">
                         <div class="ps-ai-search-wrap">
@@ -160,20 +173,6 @@ export class ApprovalInbox {
 
                 <div class="ps-ai-ctx-banner" style="display:none"></div>
 
-                <div class="ps-ai-nav-tabs">
-                    <button class="ps-ai-nav-tab active" data-tab="pending">${__("Pending")}</button>
-                    <button class="ps-ai-nav-tab" data-tab="requests"
-                            title="${__("Documents you raised that are still waiting on an approver")}">${__("My Requests")}
-                        <span class="ps-ai-requests-badge" style="display:none"></span></button>
-                    <button class="ps-ai-nav-tab" data-tab="sent_back">${__("Sent Back")}
-                        <span class="ps-ai-sentback-badge" style="display:none"></span></button>
-                    <button class="ps-ai-nav-tab" data-tab="history">${__("History")}</button>
-                    <button class="ps-ai-nav-tab ps-ai-team-tab" data-tab="team" style="display:none"
-                            title="${__("Documents raised by people who report to you")}">${__("My Team")}</button>
-                    <button class="ps-ai-nav-tab ps-ai-colleagues-tab" data-tab="colleagues" style="display:none"
-                            title="${__("Approvals done by others who hold one of your approver roles")}">${__("Colleagues")}</button>
-                    <button class="ps-ai-nav-tab" data-tab="analytics">${__("Analytics")}</button>
-                </div>
 
                 <div class="ps-ai-chips" style="display:none"></div>
                 <div class="ps-ai-stats-bar"></div>
