@@ -104,7 +104,9 @@ def _facts(doc, meta, used: set) -> list:
     """Other short fields worth a glance: what the form puts first (preview, bold, list view)."""
     skip_types = {"Section Break", "Column Break", "Tab Break", "HTML", "Button", "Table",
                   "Table MultiSelect", "Attach", "Attach Image", "Signature", "Code", "JSON",
-                  "Password", "Geolocation", "Barcode", "Image", "Fold", "Heading"} | set(_TEXT_TYPES)
+                  "Password", "Geolocation", "Barcode", "Image", "Fold", "Heading",
+                  # yes/no switches ("Disable Rounded Total") are settings, not what is decided
+                  "Check"} | set(_TEXT_TYPES)
     skip_names = {"naming_series", "amended_from", "workflow_state", "status", "letter_head",
                   "company", "currency", "conversion_rate", "plc_conversion_rate", "price_list_currency",
                   "language", "select_print_heading", "is_return", "docstatus", "title", "owner"}
@@ -112,7 +114,9 @@ def _facts(doc, meta, used: set) -> list:
     for df in meta.fields:
         if (df.fieldtype in skip_types or df.fieldname in skip_names or df.fieldname in used
                 or not _usable(df) or df.print_hide or doc.get(df.fieldname) in (None, "", 0)
-                or df.fieldname.startswith("base_") or "address" in df.fieldname):
+                or df.fieldname.startswith("base_") or "address" in df.fieldname
+                # the amount written out only repeats the total
+                or "in_words" in df.fieldname):
             continue
         weight = 0 if df.in_preview else 1 if df.bold else 2 if df.in_list_view else 3
         picked.append((weight, df))
@@ -120,8 +124,6 @@ def _facts(doc, meta, used: set) -> list:
     out = []
     for _w, df in picked[:MAX_FACTS]:
         value = _fmt(doc.get(df.fieldname), df, doc)
-        if df.fieldtype == "Check":
-            value = _("Yes")
         if value:
             out.append({"label": _(df.label or df.fieldname), "value": value})
     return out
@@ -204,11 +206,13 @@ def get_approval_preview(doctype: str, docname: str) -> dict:
     for df in meta.fields:
         if df.fieldtype not in _TEXT_TYPES or df.hidden or df.fieldname in _SKIP_TEXT:
             continue
-        # addresses are printed blocks, not something the person who raised it wrote
-        if "address" in df.fieldname or df.fieldname.endswith("_display"):
+        # addresses are printed blocks, not something the person who raised it wrote; a party
+        # name kept in a text field ("Customer Name") is already the header
+        if ("address" in df.fieldname or df.fieldname.endswith("_display")
+                or "in_words" in df.fieldname or df.fieldname in _PARTY_FIELDS):
             continue
         text = strip_html(cstr(doc.get(df.fieldname))).strip()
-        if not text:
+        if not text or text == header.get("party"):
             continue
         notes.append({"label": _(df.label or df.fieldname),
                       "text": text[:MAX_NOTE_CHARS] + ("…" if len(text) > MAX_NOTE_CHARS else "")})
