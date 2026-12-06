@@ -434,3 +434,20 @@ class TestReviewFixes(InboxCase):
         with self.assertRaises(frappe.PermissionError):
             self.apply(U_OUT, name, "Approve", expected_state="Draft")
 
+    def test_a_draft_not_yet_sent_is_not_a_request(self):
+        """Some workflows open an action at the first state for whoever may send it; that draft is
+        with its author, so My Requests and the stuck digest leave it out."""
+        from permission_manager.permission_manager.api.approval_requests import get_my_requests
+
+        name = self.raise_doc(send=False)
+        frappe.get_doc({"doctype": "PM Workflow Action", "reference_doctype": DT, "reference_name": name,
+                        "workflow_state": "Draft", "status": "Open", "priority": "Medium",
+                        "permitted_roles": [{"approver_type": "Role", "approver": R_INIT}]}).insert(
+            ignore_permissions=True)
+        frappe.set_user(U_INIT)
+        try:
+            self.assertNotIn(name, [r["docname"] for r in get_my_requests()])
+            self.assertNotIn(name, [r["docname"] for r in get_my_requests(light=1)])
+        finally:
+            frappe.set_user("Administrator")
+

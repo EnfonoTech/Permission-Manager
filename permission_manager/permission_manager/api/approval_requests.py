@@ -325,6 +325,12 @@ def get_my_requests(scope: str = "mine", light: int = 0) -> list:
         if not mine:
             return []
 
+    # still at the start (a draft not yet sent): with its author, not waiting on an approver
+    mine = {k: v for k, v in mine.items()
+            if not (v[0][0].workflow_state and v[0][0].workflow_state == _initial_state(*k)[0])}
+    if not mine:
+        return []
+
     if cint(light):
         # the tab badge only needs the count; who holds each one is worked out when the tab opens
         return [{"doctype": k[0], "docname": k[1]} for k in mine]
@@ -367,11 +373,11 @@ def get_my_requests(scope: str = "mine", light: int = 0) -> list:
 
         state = acts[0].workflow_state or ""
         waiting_from = min(a.creation for a in acts)
-        can_withdraw = False
-        if not team and cint(fact.get("docstatus")) == 0 and open_acts \
-                and state not in sent_back.get(doctype, set()):
-            initial, initial_status = _initial_state(doctype, docname)
-            can_withdraw = initial is not None and initial_status == 0 and state != initial
+        initial, initial_status = _initial_state(doctype, docname)
+        can_withdraw = bool(
+            not team and cint(fact.get("docstatus")) == 0 and open_acts
+            and initial is not None and initial_status == 0
+        )
         is_return = key in returns
         rows.append({
             "doctype": doctype,
@@ -580,10 +586,12 @@ def flag_stuck_approvals():
         fields=["name", "reference_doctype", "reference_name", "workflow_state", "assigned_to",
                 "creation"],
     )
-    # a document in a sent-back state is with the person who raised it, not stuck
+    # a document in a sent-back state, or still at its first state (a draft not yet sent), is
+    # with the person who raised it, not stuck
     sent_back = sent_back_states()
     actions = [a for a in _only_pending_docs(actions)
-               if a.workflow_state not in sent_back.get(a.reference_doctype, set())]
+               if a.workflow_state not in sent_back.get(a.reference_doctype, set())
+               and a.workflow_state != _initial_state(a.reference_doctype, a.reference_name)[0]]
     permitted: dict = {}
     names_list = [a.name for a in actions]
     for start in range(0, len(names_list), 500):
