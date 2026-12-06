@@ -253,6 +253,16 @@ def _initial_state(doctype: str, docname: str):
     return cache[wf_name]
 
 
+def _has_active_workflow(doctype: str) -> bool:
+    """Open actions can outlive their workflow: switching a PM Workflow off leaves the actions it
+    created. Nobody can act on those through the engine, and the document is no longer in an
+    approval process, so they are not "waiting on an approver"."""
+    cache = _request_cache("pm_active_wf_cache")
+    if doctype not in cache:
+        cache[doctype] = bool(frappe.db.exists("PM Workflow", {"document_type": doctype, "is_active": 1}))
+    return cache[doctype]
+
+
 def _recent_reminders(pairs) -> set:
     """Which of these documents had a reminder sent in the last 24 hours."""
     since = add_to_date(now_datetime(), hours=-24)
@@ -298,7 +308,8 @@ def get_my_requests(scope: str = "mine", light: int = 0) -> list:
     sent_back = sent_back_states()
     actions = [a for a in actions
                if (not a.for_submitter or a.for_submitter in users)
-               and a.workflow_state not in sent_back.get(a.reference_doctype, set())]
+               and a.workflow_state not in sent_back.get(a.reference_doctype, set())
+               and _has_active_workflow(a.reference_doctype)]
     actions = _only_pending_docs(actions)
     if not actions:
         return []
@@ -590,7 +601,8 @@ def flag_stuck_approvals():
     # with the person who raised it, not stuck
     sent_back = sent_back_states()
     actions = [a for a in _only_pending_docs(actions)
-               if a.workflow_state not in sent_back.get(a.reference_doctype, set())
+               if _has_active_workflow(a.reference_doctype)
+               and a.workflow_state not in sent_back.get(a.reference_doctype, set())
                and a.workflow_state != _initial_state(a.reference_doctype, a.reference_name)[0]]
     permitted: dict = {}
     names_list = [a.name for a in actions]

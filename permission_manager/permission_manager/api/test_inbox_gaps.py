@@ -128,6 +128,10 @@ class InboxCase(FrappeTestCase):
         from permission_manager.permission_manager.api.approver_away import clear_cache
 
         clear_cache()
+        # request-scoped caches: a real request starts with none, a test run shares one process
+        for key in ("pm_active_wf_cache", "pm_role_holders_cache", "pm_user_enabled_cache",
+                    "pm_request_wf_cache"):
+            setattr(frappe.local, key, {})
         frappe.set_user("Administrator")
 
     def tearDown(self):
@@ -450,4 +454,16 @@ class TestReviewFixes(InboxCase):
             self.assertNotIn(name, [r["docname"] for r in get_my_requests(light=1)])
         finally:
             frappe.set_user("Administrator")
+
+    def test_actions_of_a_switched_off_workflow_are_not_requests(self):
+        from permission_manager.permission_manager.api.approval_requests import get_my_requests
+
+        name = self.raise_doc()
+        frappe.db.set_value("PM Workflow", WF, "is_active", 0)
+        try:
+            frappe.set_user(U_INIT)
+            self.assertNotIn(name, [r["docname"] for r in get_my_requests()])
+        finally:
+            frappe.set_user("Administrator")
+            frappe.db.set_value("PM Workflow", WF, "is_active", 1)
 
