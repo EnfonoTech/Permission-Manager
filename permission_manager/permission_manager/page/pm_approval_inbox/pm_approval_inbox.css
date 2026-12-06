@@ -346,6 +346,23 @@ tr.is-open .ps-ai-chev { transform: rotate(90deg); }
     border-radius: 8px; padding: 6px 8px; }
 .ps-ai-bulk-list > div { padding: 2px 0; }
 
+/* who is on this chain / what happened */
+.ps-ai-two { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 18px; }
+.ps-ai-two > .ps-ai-dsection { margin-top: 18px; }
+.ps-ai-chain-list { display: flex; flex-direction: column; gap: 8px; }
+.ps-ai-chain-step { padding: 10px 12px; border-radius: 10px; border: 1px solid var(--ai-line); background: var(--ai-card); }
+.ps-ai-chain-step.is-current { border-color: #f5c27a; background: var(--ai-amber-bg); }
+.ps-ai-chain-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 6px; }
+.ps-ai-more-people { border: 1px dashed var(--ai-line); background: var(--ai-card); color: var(--ai-muted);
+    border-radius: 999px; padding: 2px 10px; font-size: 12px; cursor: pointer; }
+.ps-ai-more-people:hover { color: var(--ai-text); border-color: var(--ai-muted); }
+.ps-ai-pill.is-accent { background: var(--ai-blue-bg); color: var(--ai-blue); font-weight: 500; }
+
+/* coming to you: read-only, quieter than what is waiting now */
+.ps-ai-sec.is-upcoming { --ai-tone: #475569; --ai-tone-bg: #eef2f6; border-style: dashed; }
+.ps-ai-sec-note { font-size: 12px; font-weight: 400; }
+.ps-ai-list tr.ps-ai-row.is-upcoming td.c-doc .ps-ai-docno { font-weight: 500; }
+
 /* ── Phones ─────────────────────────────────────────────────────────────────── */
 @media (max-width: 767px) {
     .ps-ai-modern { padding: 10px; }
@@ -381,4 +398,6 @@ tr.is-open .ps-ai-chev { transform: rotate(90deg); }
     .ps-ai-dhead { flex-direction: column; }
     .ps-ai-dtotal { text-align: left; }
     .ps-ai-files { grid-template-columns: 1fr; }
+    .ps-ai-two { grid-template-columns: 1fr; gap: 0; }
+    .ps-ai-sec-note { display: none; }
 }

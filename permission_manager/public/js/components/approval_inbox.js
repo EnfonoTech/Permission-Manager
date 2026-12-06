@@ -400,9 +400,11 @@ export class ApprovalInbox {
                 }));
                 _order_actions(this.items);
                 this._by_name = new Map(this.items.map((i) => [i.name, i]));
+                this._upcoming = null;
                 this._switch_tab(this._active_tab);
                 this._refresh_sent_back_badge();
                 this._refresh_requests_badge();
+                this._load_upcoming();
             },
             error: () => {
                 $body.html(`
@@ -493,7 +495,9 @@ export class ApprovalInbox {
                     <h4>${__("All clear")}</h4>
                     <p>${__("Nothing is waiting on you.")}</p>
                 </div>
+                <div class="ps-ai-groups"></div>
             `);
+            this._paint_upcoming();
             return;
         }
 
@@ -525,6 +529,86 @@ export class ApprovalInbox {
         $body.find(".ps-ai-sel-clear").on("click", () => this._clear_selection());
 
         this._apply_filter();
+        this._paint_upcoming();
+    }
+
+    // ── Coming to you ─────────────────────────────────────────────────────────
+    // Documents still at an earlier step whose route reaches a step this user acts on. Read
+    // only: nothing can be approved before it arrives; the row says where it is now.
+
+    _load_upcoming() {
+        _call(API + "approval_requests.get_upcoming_approvals", {}).then((r) => {
+            this._upcoming = r.ok ? (r.message || []) : [];
+            this._upcoming_by_name = new Map(this._upcoming.map((i) => [i.name, i]));
+            if (this._active_tab === "pending") this._paint_upcoming();
+        });
+    }
+
+    _paint_upcoming() {
+        const $groups = this.wrapper.find(".ps-ai-groups");
+        $groups.find(".ps-ai-sec.is-upcoming").remove();
+        const rows = this._upcoming || [];
+        if (!$groups.length || !rows.length) return;
+        const collapsed = this.collapsed.__upcoming !== false && this.collapsed.__upcoming !== undefined
+            ? true : false;
+        const $sec = $(`
+            <section class="ps-ai-sec is-upcoming${collapsed ? " is-collapsed" : ""}">
+                <header class="ps-ai-sec-head">
+                    <span class="ps-ai-sec-title">${__("Coming to you")}</span>
+                    <span class="ps-ai-sec-count">${rows.length}</span>
+                    <span class="ps-ai-dim ps-ai-sec-note">${__("still at an earlier step; it reaches you later")}</span>
+                    <span class="ps-ai-sec-toggle">${frappe.utils.icon("small-down", "xs")}</span>
+                </header>
+                <div class="ps-ai-sec-body">
+                    <table class="ps-ai-list">
+                        <colgroup>
+                            <col class="c-chk"><col class="c-wait"><col class="c-doc">
+                            <col class="c-party"><col class="c-amt"><col class="c-act">
+                        </colgroup>
+                        <tbody class="ps-ai-tbody">${rows.map((row) => {
+                            const pri = ["High", "Urgent", "Critical"].includes(row.priority)
+                                ? `<span class="ps-ai-pill ${row.priority === "High" ? "is-warning" : "is-danger"}">${esc(__(row.priority))}</span>` : "";
+                            return `
+                            <tr class="ps-ai-row is-upcoming" data-name="${esc(row.name)}">
+                                <td class="c-chk"></td>
+                                <td class="c-wait" data-label="${__("At this step")}"><span class="ps-ai-pill is-muted"
+                                    title="${__("Days at its current step")}">${row.waiting_days}d</span></td>
+                                <td class="c-doc" data-label="${__("Document")}">
+                                    <div class="ps-ai-doc"><span class="ps-ai-chev">${frappe.utils.icon("right", "xs")}</span>
+                                        <a class="ps-ai-docno" href="${esc(row.doc_url)}" target="_blank">${esc(row.docname)}</a>${pri}</div>
+                                    <div class="ps-ai-sub ps-ai-ellipsis">${esc(row.transaction || row.doctype)} · ${__("now at {0}", [esc(row.state)])}</div>
+                                </td>
+                                <td class="c-party" data-label="${__("Party")}">
+                                    <div class="ps-ai-ellipsis" title="${esc(row.party)}">${esc(row.party || "—")}</div>
+                                    ${row.creator ? `<div class="ps-ai-sub">${__("by {0}", [esc(row.creator)])}</div>` : ""}
+                                </td>
+                                <td class="c-amt" data-label="${__("Amount")}">${esc(row.amount_display || "")}</td>
+                                <td class="c-act"><div class="ps-ai-actions">
+                                    <span class="ps-ai-pill is-accent" title="${__("{0} step(s) away", [row.steps_away])}">${
+                                        __("Reaches you at {0}", [esc(row.reaches_at)])}</span>
+                                </div></td>
+                            </tr>
+                            <tr class="ps-ai-detail-row" data-name="${esc(row.name)}" style="display:none">
+                                <td colspan="6"><div class="ps-ai-detail"></div></td>
+                            </tr>`;
+                        }).join("")}</tbody>
+                    </table>
+                </div>
+            </section>
+        `);
+        $sec.find(".ps-ai-sec-head").on("click", () => {
+            const now = !$sec.hasClass("is-collapsed");
+            this.collapsed.__upcoming = now;
+            $sec.toggleClass("is-collapsed", now);
+        });
+        $sec.find("tr.ps-ai-row").on("click", (e) => {
+            if ($(e.target).closest("a, button, input").length) return;
+            const $tr = $(e.currentTarget);
+            const row = this._upcoming_by_name.get($tr.attr("data-name"));
+            if (row) this._toggle_detail($tr, $tr.next(".ps-ai-detail-row"), row);
+        });
+        $groups.append($sec);
+        this._apply_filter({ keep_selection: true });
     }
 
     _sorted_items() {
@@ -905,13 +989,57 @@ export class ApprovalInbox {
                     return `${i ? `<span class="ps-ai-step-arrow">→</span>` : ""}<span class="ps-ai-pill ps-ai-step ${tone}${
                         ph.status === "current" && holders ? " is-clickable" : ""}">${icon}${esc(ph.state)}${who}</span>`;
                 }).join("")}</div>`;
-                if ((L.roles || []).length) {
-                    html += `<div class="ps-ai-holders" style="display:none">${(L.roles || []).map((r) => `
-                        <div class="ps-ai-holder-group"><div class="ps-ai-dlabel">${esc(r.role)} · ${r.count}</div>
-                        <div class="ps-ai-people">${(r.users || []).length
-                            ? r.users.map((u) => `<span class="ps-ai-person" title="${esc(u.user)}"><span class="ps-ai-avatar">${initials(u.full_name)}</span>${esc(u.full_name)}</span>`).join("")
-                            : `<span class="ps-ai-dim">${__("nobody holds this role")}</span>`}</div></div>`).join("")}</div>`;
-                }
+            }
+
+            // who is on this chain, step by step (who raised it, who can act now, who comes after)
+            // beside what happened, in order
+            const person = (u) => `<span class="ps-ai-person" title="${esc(u.user)}"><span class="ps-ai-avatar">${
+                initials(u.full_name)}</span>${esc(u.full_name)}</span>`;
+            const people_html = (groups) => {
+                const all = [];
+                (groups || []).forEach((g) => (g.users || []).forEach((u) => all.push(u)));
+                if (!all.length) return `<span class="ps-ai-dim">${__("nobody holds this role")}</span>`;
+                const SHOW = 6;
+                return all.slice(0, SHOW).map(person).join("")
+                    + (all.length > SHOW ? `<button class="ps-ai-more-people" data-more="${esc(JSON.stringify(
+                        all.slice(SHOW).map((u) => ({ user: u.user, full_name: u.full_name }))))}">+${all.length - SHOW} ${__("more")}</button>` : "");
+            };
+            const steps_html = chain.map((ph) => {
+                const tone = ph.status === "done" ? "is-ok" : ph.status === "current" ? "is-warning" : "is-muted";
+                const label = ph.status === "done" ? __("Done") : ph.status === "current" ? __("Can act now") : __("Next");
+                const roles = (ph.roles || []).join(" / ");
+                return `<div class="ps-ai-chain-step ${ph.status === "current" ? "is-current" : ""}">
+                    <div class="ps-ai-chain-head">
+                        <span class="ps-ai-pill ${tone}">${label}</span>
+                        <b>${esc(ph.state)}</b>
+                        ${roles ? `<span class="ps-ai-dim">${esc(roles)}</span>` : ""}
+                    </div>
+                    <div class="ps-ai-people">${ph.status === "done" && ph.by
+                        ? `<span class="ps-ai-dim">${__("by")}</span> ${person({ user: "", full_name: ph.by })}`
+                        : (ph.holders || []).length ? people_html(ph.holders)
+                        : `<span class="ps-ai-dim">${ph.final ? __("end of the chain") : "—"}</span>`}</div>
+                </div>`;
+            }).join("");
+            const events = L.events || [];
+            const events_html = events.length
+                ? events.map((ev) => `<div class="ps-ai-act">
+                        <span class="ps-ai-avatar">${initials(ev.by || ev.user)}</span>
+                        <div class="ps-ai-act-main"><b>${esc(ev.by || ev.user || __("Unknown"))}</b>
+                            <span class="ps-ai-dim">${esc(ev.state || __("Draft"))} → </span><b>${esc(ev.to_state || "")}</b></div>
+                        <span class="ps-ai-dim ps-ai-act-on">${esc(ev.on || "")}</span>
+                    </div>`).join("")
+                : `<div class="ps-ai-dim">${__("Nothing has moved yet.")}</div>`;
+            if (chain.length) {
+                html += `<div class="ps-ai-two">
+                    <div class="ps-ai-dsection">
+                        <div class="ps-ai-dsection-title">${__("Who is on this chain")}</div>
+                        <div class="ps-ai-chain-list">${steps_html}</div>
+                    </div>
+                    <div class="ps-ai-dsection">
+                        <div class="ps-ai-dsection-title">${__("What happened, in order")} <span class="ps-ai-count">${events.length}</span></div>
+                        <div class="ps-ai-activity">${events_html}</div>
+                    </div>
+                </div>`;
             }
 
             // key facts
@@ -986,7 +1114,15 @@ export class ApprovalInbox {
             $box.html(`<div class="ps-ai-dcard">${html}</div>`);
             $box.find(".ps-ai-step.is-clickable").on("click", (e) => {
                 e.stopPropagation();
-                $box.find(".ps-ai-holders").toggle();
+                const $c = $box.find(".ps-ai-chain-step.is-current");
+                if ($c.length) $c[0].scrollIntoView({ block: "nearest", behavior: "smooth" });
+            });
+            $box.find(".ps-ai-more-people").on("click", (e) => {
+                e.stopPropagation();
+                const $b = $(e.currentTarget);
+                let rest = [];
+                try { rest = JSON.parse($b.attr("data-more") || "[]"); } catch (err) { rest = []; }
+                $b.replaceWith(rest.map(person).join(""));
             });
         });
     }
@@ -1350,7 +1486,9 @@ export class ApprovalInbox {
         let shown = 0;
         this.wrapper.find("tr.ps-ai-row").each((_, tr) => {
             const $tr = $(tr);
-            const item = this._by_name && this._by_name.get($tr.attr("data-name"));
+            const key = $tr.attr("data-name");
+            const item = (this._by_name && this._by_name.get(key))
+                || (this._upcoming_by_name && this._upcoming_by_name.get(key));
             const show = !!item && this._item_visible(item);
             $tr.toggle(show);
             $tr.next(".ps-ai-detail-row").toggle(show && $tr.hasClass("is-open"));

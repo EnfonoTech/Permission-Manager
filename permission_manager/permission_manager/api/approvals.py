@@ -1647,21 +1647,26 @@ def _shortest_path(edges: dict, start: str, targets: set) -> list:
 
 
 def _role_holders(roles) -> list:
-    """Enabled users holding each role, so a stalled approval has a name to chase."""
+    """Enabled users holding each role, so a stalled approval has a name to chase.
+
+    Two queries for any number of roles (it was one per holder), so every step of a chain can
+    carry its people."""
+    roles = sorted({r for r in roles if r})
+    if not roles:
+        return []
+    has = frappe.get_all("Has Role", filters={"role": ["in", roles], "parenttype": "User"},
+                         fields=["role", "parent"])
+    users = sorted({h.parent for h in has} - {"Administrator", "Guest"})
+    info = {}
+    for start in range(0, len(users), 500):
+        for u in frappe.get_all("User", filters={"name": ["in", users[start:start + 500]], "enabled": 1},
+                                fields=["name", "full_name"]):
+            info[u.name] = u.full_name or u.name.split("@")[0]
     out = []
-    for role in sorted({r for r in roles if r}):
-        users = frappe.get_all(
-            "Has Role", filters={"role": role, "parenttype": "User"}, pluck="parent"
-        )
-        people = []
-        for u in sorted(set(users)):
-            if u in ("Administrator", "Guest"):
-                continue
-            row = frappe.db.get_value("User", u, ["enabled", "full_name"], as_dict=True)
-            if not row or not row.enabled:
-                continue
-            people.append({"user": u, "full_name": row.full_name or u.split("@")[0]})
-        out.append({"role": role, "users": people, "count": len(people)})
+    for role in roles:
+        people = sorted({h.parent for h in has if h.role == role and h.parent in info})
+        out.append({"role": role, "users": [{"user": u, "full_name": info[u]} for u in people],
+                    "count": len(people)})
     return out
 
 
@@ -1774,18 +1779,23 @@ def get_document_lifecycle(doctype: str, docname: str) -> dict:
     # A document that has reached a submitting state is finished: marking that last step
     # "current" would draw it as still waiting on somebody.
     finished = current in finals or cint(doc.get("docstatus")) == 1
+    all_holders = {r["role"]: r for r in _role_holders({r for st in chain_states for r in roles_at.get(st, [])})}
+    holders_of = {st: [all_holders[r] for r in sorted(roles_at.get(st, [])) if r in all_holders]
+                  for st in chain_states}
     chain = []
     for i, st in enumerate(chain_states):
         chain.append({
             "state": st,
             "status": "done" if (i < cur_idx or finished) else "current" if i == cur_idx else "upcoming",
             "roles": sorted(roles_at.get(st, [])),
+            # who holds the roles of this step, for every step and not only the one it is at:
+            # the person raising it, each approver along the way
+            "holders": holders_of.get(st, []),
             "by": done_by.get(st, ""),
             "final": st in finals,
         })
 
-    pending_roles = roles_at.get(current, set())
-    return {"chain": chain, "roles": _role_holders(pending_roles),
+    return {"chain": chain, "roles": holders_of.get(current) or _role_holders(roles_at.get(current, set())),
             "events": events, "current": current, "finished": bool(finished)}
 
 

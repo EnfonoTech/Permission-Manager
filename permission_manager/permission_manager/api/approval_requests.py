@@ -19,7 +19,7 @@ and there was no way to pull back a wrong submission or chase a slow approver.
 
 import frappe
 from frappe import _
-from frappe.utils import add_to_date, cint, escape_html, get_url, now_datetime
+from frappe.utils import add_to_date, cint, escape_html, flt, get_url, now_datetime
 
 from permission_manager.permission_manager.api.approvals import (
     _doc_facts,
@@ -636,3 +636,177 @@ def flag_stuck_approvals():
                               "from the document (Workflow > Reassign Approver).")) + "</p><ul>" + lines + "</ul>"
     )
     _notify_users(managers, subject, message, None, "Administrator")
+
+
+# ─── Coming to you ────────────────────────────────────────────────────────────
+
+#: How many documents one call reads to work out their route. Each is loaded once to evaluate
+#: its transition conditions; past this many the oldest-waiting are kept.
+UPCOMING_DOC_CAP = 250
+
+
+@frappe.whitelist()
+def get_upcoming_approvals() -> list:
+    """Documents still at an earlier step whose route will reach a step this user acts on.
+
+    The engine opens an action only for a document's current state, so an approver of a later
+    step saw nothing until the document arrived. This reads ahead, read-only: for each open
+    document the user may open, the route from where it is now is followed through the
+    transitions its own conditions allow (rejections, returns and the way back to the first
+    state are not a route forward), and the document is listed when that route reaches a state
+    whose transitions the user's roles may perform. Nothing here can be approved early; the row
+    says where it is now and where it will reach the user.
+    """
+    from permission_manager.permission_manager.api.approvals import _condition_holds
+
+    user = frappe.session.user
+    if user in ("Administrator", "Guest"):
+        return []
+    roles = set(frappe.get_roles(user))
+
+    workflows = frappe.get_all("PM Workflow", filters={"is_active": 1},
+                               fields=["name", "document_type", "workflow_state_field"])
+    if not workflows:
+        return []
+    by_wf = {w.name: w for w in workflows}
+    transitions = frappe.get_all(
+        "PM Workflow Transition",
+        filters={"parent": ["in", list(by_wf)]},
+        fields=["parent", "idx", "state", "action", "next_state", "allowed", "approver_type",
+                "condition", "is_return_for_correction"],
+        order_by="idx asc",
+    )
+    sent_back = sent_back_states()
+    first_state = {}
+    for row in frappe.get_all("PM Workflow Document State", filters={"parent": ["in", list(by_wf)], "idx": 1},
+                              fields=["parent", "state"]):
+        first_state[row.parent] = row.state
+
+    mine: dict = {}       # workflow -> states where this user may act
+    forward: dict = {}    # workflow -> transitions that move a document on
+    for t in transitions:
+        if (t.approver_type == "Role" and t.allowed in roles) or (t.approver_type == "User" and t.allowed == user):
+            mine.setdefault(t.parent, set()).add(t.state)
+        wf_doctype = by_wf[t.parent].document_type
+        backwards = (
+            (t.action or "").strip().lower().startswith("reject")
+            or cint(t.is_return_for_correction)
+            or t.next_state == first_state.get(t.parent)
+            or t.next_state in sent_back.get(wf_doctype, set())
+        )
+        if not backwards and t.next_state:
+            forward.setdefault(t.parent, []).append(t)
+    # a step the user acts on that is the first state is raising documents, not approving them
+    for wf_name in list(mine):
+        mine[wf_name].discard(first_state.get(wf_name))
+        if not mine[wf_name]:
+            del mine[wf_name]
+    if not mine:
+        return []
+
+    wf_of_doctype: dict = {}
+    for w in workflows:
+        wf_of_doctype.setdefault(w.document_type, []).append(w.name)
+    doctypes = [dt for dt, names in wf_of_doctype.items() if any(n in mine for n in names)]
+    hidden = set(_hidden_doctypes()) | {"Stock Entry"}
+    doctypes = [dt for dt in doctypes if dt not in hidden]
+    if not doctypes:
+        return []
+
+    actions = frappe.get_all(
+        "PM Workflow Action",
+        filters={"status": ["in", ["Open", "Forwarded"]], "reference_doctype": ["in", doctypes]},
+        fields=["name", "reference_doctype", "reference_name", "workflow_state", "creation", "priority",
+                "for_submitter"],
+        order_by="creation asc",
+    )
+    actions = _only_pending_docs(actions)
+    first_per_doc: dict = {}
+    for a in actions:
+        first_per_doc.setdefault((a.reference_doctype, a.reference_name), a)
+    # a document already at a step of mine is in Pending, not coming
+    candidates = {k: a for k, a in first_per_doc.items()
+                  if not any(a.workflow_state in mine.get(n, set()) for n in wf_of_doctype.get(k[0], []))}
+    if not candidates:
+        return []
+    openable = _documents_user_can_open(list(candidates))
+    keys = [k for k in candidates if k in openable][:UPCOMING_DOC_CAP]
+    if not keys:
+        return []
+
+    from permission_manager.permission_manager.workflow import get_workflow_name
+
+    rows, people = [], set()
+    facts = _doc_facts(keys)
+    returns = _returns_among(keys)
+    now = now_datetime()
+    for key in keys:
+        a = candidates[key]
+        names = wf_of_doctype.get(key[0], [])
+        if len(names) == 1:
+            wf_name = names[0]
+        else:
+            try:
+                wf_name = get_workflow_name(key[0], key[1])
+            except Exception:
+                frappe.clear_last_message()
+                continue
+        if wf_name not in mine:
+            continue
+        try:
+            doc = frappe.get_doc(key[0], key[1])
+        except Exception:
+            frappe.clear_last_message()
+            continue
+
+        # fewest steps forward from where it is to a state of mine, through what its conditions allow
+        edges: dict = {}
+        for t in forward.get(wf_name, []):
+            if _condition_holds(t.condition, doc):
+                edges.setdefault(t.state, []).append(t.next_state)
+        start, targets = a.workflow_state, mine[wf_name]
+        seen, queue, path = {start}, [[start]], None
+        while queue and path is None:
+            p = queue.pop(0)
+            for nxt in edges.get(p[-1], []):
+                if nxt in seen:
+                    continue
+                if nxt in targets:
+                    path = p + [nxt]
+                    break
+                seen.add(nxt)
+                queue.append(p + [nxt])
+        if not path:
+            continue
+
+        fact = facts.get(key) or frappe._dict()
+        submitter = a.for_submitter or fact.get("owner") or ""
+        people.add(submitter)
+        is_return = key in returns
+        rows.append({
+            "name": "upcoming::%s::%s" % key,
+            "doctype": key[0],
+            "docname": key[1],
+            "transaction": transaction_label(key[0], is_return),
+            "transaction_filter": transaction_filter_value(key[0], is_return),
+            "doc_url": "/app/%s/%s" % (_safe_slug(key[0]), key[1]),
+            "state": a.workflow_state,
+            "reaches_at": path[-1],
+            "steps_away": len(path) - 1,
+            "waiting_days": int((now - a.creation).total_seconds() / 86400),
+            "doc_days": int((now - fact.creation).total_seconds() / 86400) if fact.get("creation") else 0,
+            "creation_iso": str(fact.get("creation") or a.creation)[:10],
+            "party": fact.get("party") or "",
+            "amount": flt(fact.get("amount")),
+            "amount_display": _format_amount(fact.get("amount"), fact.get("currency")),
+            "company": fact.get("company") or "",
+            "priority": a.priority or "Medium",
+            "creator_user": submitter,
+            "upcoming": True,
+        })
+
+    names = _full_names(people)
+    for row in rows:
+        row["creator"] = names.get(row.pop("creator_user")) or ""
+    rows.sort(key=lambda r: (r["steps_away"], -r["waiting_days"]))
+    return rows

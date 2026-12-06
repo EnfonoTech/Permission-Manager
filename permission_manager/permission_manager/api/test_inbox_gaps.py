@@ -467,3 +467,34 @@ class TestReviewFixes(InboxCase):
             frappe.set_user("Administrator")
             frappe.db.set_value("PM Workflow", WF, "is_active", 1)
 
+
+
+class TestComingToYou(InboxCase):
+    def test_a_later_step_sees_the_document_before_it_arrives(self):
+        from permission_manager.permission_manager.api.approval_requests import get_upcoming_approvals
+        from permission_manager.permission_manager.api.approvals import get_document_lifecycle
+
+        name = self.raise_doc()
+        row = frappe.db.get_value("PM Workflow Transition",
+                                  {"parent": WF, "state": "Pending L2", "action": "Approve"}, "name")
+        frappe.db.set_value("PM Workflow Transition", row, "allowed", R_READ)
+        try:
+            frappe.set_user(U_COVER)
+            mine = [r for r in get_upcoming_approvals() if r["docname"] == name]
+            self.assertEqual(len(mine), 1)
+            self.assertEqual(mine[0]["reaches_at"], "Pending L2")
+            self.assertEqual(mine[0]["steps_away"], 1)
+            # the approver of the step it is at has it in Pending, not coming
+            frappe.set_user(U_A)
+            self.assertNotIn(name, [r["docname"] for r in get_upcoming_approvals()])
+            # nobody outside the chain sees it coming
+            frappe.set_user(U_OUT)
+            self.assertEqual(get_upcoming_approvals(), [])
+            # every step carries its people, not only the current one
+            frappe.set_user("Administrator")
+            chain = get_document_lifecycle(DT, name)["chain"]
+            later = next(s for s in chain if s["state"] == "Pending L2")
+            self.assertIn(U_COVER, [u["user"] for h in later["holders"] for u in h["users"]])
+        finally:
+            frappe.set_user("Administrator")
+            frappe.db.set_value("PM Workflow Transition", row, "allowed", R_APPR)
