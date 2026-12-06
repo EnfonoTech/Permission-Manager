@@ -12,11 +12,15 @@ Two pieces:
 Routing summary:
   * Purchase Invoice — by account group (service), currency (local/import), or Asset item.
   * Purchase Order   — the Asset chain for fixed-asset POs; else, like the invoice, the chain of
-                       the group a SERVICE line's expense account carries; else PO Approver
-                       (Branch Head where the site has no such role).
+                       the group a SERVICE line's expense account carries; else, in the company's
+                       own currency, PO Approver (Branch Head where the site has no such role);
+                       in another currency, the buyer's assistant first and then the foreign
+                       approver (see apply_po_foreign_two_step).
   * Journal Entry    — by Journal Entry Template.
   * Payment Entry    — by supplier-payment category (advance vs PI payment).
 """
+
+import re
 
 import frappe
 from frappe.utils import cint, cstr
@@ -568,6 +572,9 @@ def _build_po(groups):
 	_build("Purchase Order", PO_WORKFLOW, states + group_states, tx + group_tx)
 	# routes a site added by hand were carried over as they were
 	guard_po_plain_routes()
+	# the PO approver's rows above carry no currency: where the site has the foreign two-step flow
+	# they are closed to a foreign order again
+	apply_po_foreign_two_step()
 
 
 def po_guarded_condition(condition):
@@ -633,6 +640,171 @@ def add_po_group_routes() -> int:
 	if added:
 		frappe.clear_document_cache("PM Workflow", wf)
 	return added
+
+
+# ── Foreign-currency orders: two approvals ───────────────────────────────────
+# An order in a currency other than its company's is approved by the buyer's assistant first and then by
+# the role that approves foreign-currency invoices; an order in the company's own currency keeps its one
+# approval by the PO approver. Steel Force had the first half by hand (an assistant route for foreign
+# orders beside the PO approver's route for local ones, rows that live only in its database), but the
+# PO approver's generated route names no currency, so it could approve a foreign order on its own and the
+# assistant's approval went straight to Approved.
+#
+# Done in place, as add_po_group_routes does, and kept across a rebuild: the rows it adds are not
+# generated (so a rebuild carries them over, and the second state with them), and `_build_po` closes the
+# generated PO approver rows to local orders again. A site is switched on by the patch only when it already
+# tells foreign orders from local ones at Pending; a rebuild never switches a site on.
+PO_FIRST_ROLE = PI_LOCAL_ROLE
+PO_SECOND_STATE = "Pending Purchase Approver"
+PO_FINANCE_STATE = "Pending Finance"
+PO_LOCAL = "doc.currency == %s" % COMPANY_CURRENCY_EXPR
+PO_FOREIGN = "doc.currency != %s" % COMPANY_CURRENCY_EXPR
+# the stamp sf_trading's finance rules put on an order that goes to Finance after its approval
+PO_FINANCE_RULE = 'doc.get("custom_finance_rule")'
+PO_NO_FINANCE_RULE = 'not doc.get("custom_finance_rule")'
+
+_CURRENCY_TEST = re.compile(r"doc\.currency\s*(==|!=)")
+_FOREIGN_TEST = re.compile(r"doc\.currency\s*!=")
+_GROUP_CHAIN = re.compile(r"custom_approval_group\s*==")
+
+
+def po_foreign_roles():
+	"""(first, second) approving roles of a foreign-currency order, or None: a site that lacks one of the
+	two roles keeps its single approval (the invoice's own fallback to Purchase Manager makes no sense
+	for a second approval, so the dedicated role is required)."""
+	if frappe.db.exists("Role", PO_FIRST_ROLE) and frappe.db.exists("Role", PI_IMPORT_ROLE):
+		return PO_FIRST_ROLE, PI_IMPORT_ROLE
+	return None
+
+
+def po_local_condition(condition):
+	"""`condition` closed to an order in its company's own currency. A condition that already tests the
+	currency is left as it is, so this is idempotent."""
+	c = cstr(condition).strip()
+	if _CURRENCY_TEST.search(c):
+		return condition
+	return PO_LOCAL if not c else "(%s) and (%s)" % (PO_LOCAL, c)
+
+
+def po_has_foreign_route(wf=None) -> bool:
+	"""Does the live Purchase Order workflow already give the assistant a route for foreign orders at
+	Pending? That is what marks a site that tells the two apart."""
+	wf = wf or _common_workflow("Purchase Order", PO_WORKFLOW)
+	if not wf:
+		return False
+	for t in frappe.get_all("PM Workflow Transition",
+	                        filters={"parent": wf, "parenttype": "PM Workflow", "state": "Pending",
+	                                 "allowed": PO_FIRST_ROLE},
+	                        fields=["condition"]):
+		if _FOREIGN_TEST.search(cstr(t.condition)):
+			return True
+	return False
+
+
+def _ensure_state_master(state):
+	if not frappe.db.exists("Workflow State", state):
+		frappe.get_doc({"doctype": "Workflow State", "workflow_state_name": state}).insert(ignore_permissions=True)
+
+
+def _append_row(wf, child, parentfield, row):
+	"""Add one child row to the live workflow without saving the parent."""
+	last = frappe.get_all(child, filters={"parent": wf, "parenttype": "PM Workflow"},
+	                      fields=["idx"], order_by="idx desc", limit=1)
+	doc = frappe.new_doc(child)
+	doc.update(row)
+	doc.update({"parent": wf, "parenttype": "PM Workflow", "parentfield": parentfield,
+	            "idx": (cint(last[0].idx) if last else 0) + 1})
+	# an empty Link is filled with the acting user's default company on new_doc; the engine reads the
+	# parent's company only, and the rows' are kept clear (see _make_common)
+	if frappe.get_meta(child).has_field("company"):
+		doc.company = None
+	doc.db_insert()
+
+
+def _hand_row(*args, **kwargs):
+	"""A row the config does not own: a rebuild carries it over instead of regenerating it."""
+	return dict(_t(*args, **kwargs), is_generated=0)
+
+
+def apply_po_foreign_two_step(enable=False) -> int:
+	"""Foreign-currency orders (a currency other than the order's company's, no approval group): the
+	assistant approves at Pending, the order then waits at `Pending Purchase Approver`, and the foreign
+	approver approves it from there. Local orders keep the one approval by the PO approver.
+
+	Rows changed or added, in place, the parent never saved:
+	  * the assistant's foreign Approve goes to the second state instead of Approved / Pending Finance
+	    (missing assistant routes are added);
+	  * the plain approver's routes at Pending (PO Approver; Branch Head where the site's workflow still
+	    names it) are closed to local orders, so it cannot approve a foreign order around the assistant;
+	  * the second state's Approve / Reject for the foreign approver, with the Finance hand-over where the
+	    site has that state.
+
+	Idempotent. Without `enable`, a workflow that has no second state yet is left alone (a rebuild must
+	never switch a site on). Returns the number of rows changed or added."""
+	wf = _common_workflow("Purchase Order", PO_WORKFLOW)
+	roles = po_foreign_roles()
+	if not wf or not roles:
+		return 0
+	first, second = roles
+	filters = {"parent": wf, "parenttype": "PM Workflow"}
+	states = set(frappe.get_all("PM Workflow Document State", filters=filters, pluck="state"))
+	if "Pending" not in states or (PO_SECOND_STATE not in states and not enable):
+		return 0
+	rows = frappe.get_all("PM Workflow Transition", filters=filters,
+	                      fields=["name", "state", "action", "next_state", "allowed", "condition"])
+	changed = 0
+
+	def update(row, **values):
+		nonlocal changed
+		frappe.db.set_value("PM Workflow Transition", row.name, values, update_modified=False)
+		changed += 1
+
+	def add(row):
+		nonlocal changed
+		_append_row(wf, "PM Workflow Transition", "transitions", row)
+		changed += 1
+
+	if PO_SECOND_STATE not in states:
+		_ensure_state_master(PO_SECOND_STATE)
+		_append_row(wf, "PM Workflow Document State", "states", _st(PO_SECOND_STATE, "0", second))
+		states.add(PO_SECOND_STATE)
+		changed += 1
+
+	# 1. the assistant's approval of a foreign order goes on to the second state
+	foreign_first = [t for t in rows if t.state == "Pending" and t.allowed == first
+	                 and _FOREIGN_TEST.search(cstr(t.condition))]
+	for t in foreign_first:
+		if t.action == "Approve" and t.next_state in ("Approved", PO_FINANCE_STATE):
+			update(t, next_state=PO_SECOND_STATE)
+	if not any(t.action == "Approve" for t in foreign_first):
+		add(_hand_row("Pending", "Approve", PO_SECOND_STATE, first, cond="(%s) and (%s)" % (PO_NO_GROUP, PO_FOREIGN)))
+	if not any(t.action == "Reject" for t in foreign_first):
+		add(_hand_row("Pending", "Reject", "Rejected", first, cond="(%s) and (%s)" % (PO_NO_GROUP, PO_FOREIGN),
+		              rfc=1, comment=1))
+
+	# 2. the plain approver (PO Approver, or whoever the site's workflow still names, Branch Head) no longer
+	# acts on a foreign order at Pending: every route there that is not a group's own chain and is not the
+	# assistant's or the foreign approver's is closed to local orders
+	for t in rows:
+		if t.state != "Pending" or t.allowed in (first, second) or _GROUP_CHAIN.search(cstr(t.condition)):
+			continue
+		new = po_local_condition(t.condition)
+		if new != t.condition:
+			update(t, condition=new)
+
+	# 3. the second approval
+	finance = PO_FINANCE_STATE in states
+	present = {(t.action, t.next_state) for t in rows if t.state == PO_SECOND_STATE and t.allowed == second}
+	if ("Approve", "Approved") not in present:
+		add(_hand_row(PO_SECOND_STATE, "Approve", "Approved", second, cond=PO_NO_FINANCE_RULE if finance else None))
+	if ("Reject", "Rejected") not in present:
+		add(_hand_row(PO_SECOND_STATE, "Reject", "Rejected", second, rfc=1, comment=1))
+	if finance and ("Approve", PO_FINANCE_STATE) not in present:
+		add(_hand_row(PO_SECOND_STATE, "Approve", PO_FINANCE_STATE, second, cond=PO_FINANCE_RULE))
+
+	if changed:
+		frappe.clear_document_cache("PM Workflow", wf)
+	return changed
 
 
 def _build_payment_entry():
