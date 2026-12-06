@@ -156,6 +156,8 @@
 .ps-ai-min .ps-ai-nav-tabs .ps-ai-nav-tab:hover { color: var(--text-color); }
 .ps-ai-min .ps-ai-nav-tabs .ps-ai-nav-tab.active { color: var(--text-color); border-bottom-color: var(--text-color); }
 .ps-ai-min .ps-ai-nav-tab { white-space: nowrap; }
+.ps-ai-min .ps-ai-nav-tab:focus { outline: none; box-shadow: none; }
+.ps-ai-min .ps-ai-nav-tab:focus-visible { outline: 2px solid var(--text-muted); outline-offset: -2px; }
 .ps-ai-min .ps-ai-total-badge, .ps-ai-min .ps-ai-requests-badge, .ps-ai-min .ps-ai-sentback-badge {
     display: inline-block; min-width: 18px; padding: 0 5px; margin-left: 4px; border-radius: 9px;
     font-size: 11px; line-height: 17px; text-align: center; background: var(--subtle-fg); color: var(--text-muted);
@@ -304,8 +306,9 @@ tr.is-open .ps-ai-chev { transform: rotate(90deg); }
     }
     .ps-ai-min .ps-ai-table td { border: none !important; padding: 3px 0 !important; max-width: none !important; text-align: left !important; }
     .ps-ai-min .ps-ai-table td[data-label]::before {
-        content: attr(data-label); display: inline-block; min-width: 84px; font-size: 11px; color: var(--text-muted);
+        content: attr(data-label); display: block; margin-bottom: 1px; font-size: 11px; color: var(--text-muted);
     }
+    .ps-ai-min .ps-ai-table td + td[data-label] { padding-top: 6px !important; }
     .ps-ai-min .ps-ai-table td.ps-ai-col-chk { position: absolute; top: 8px; right: 10px; width: auto; }
     .ps-ai-min .ps-ai-table td.ps-ai-col-actions { width: 100%; padding-top: 8px !important; position: static; box-shadow: none; background: transparent; }
     .ps-ai-min .ps-ai-toolbar-right { padding-bottom: 6px; }
