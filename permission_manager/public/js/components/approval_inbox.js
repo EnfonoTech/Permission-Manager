@@ -107,6 +107,7 @@ export class ApprovalInbox {
         this._to_date         = "";
         this._f               = { category: "", company: "", priority: "", role: "", creator: "", state: "", flag: "" };
         this._sort_key        = "";
+        this.collapsed        = {};
         this._requests_count  = null;
         this._sort            = { key: "", dir: "desc" };   // "" = the server's order
         this._active_tab      = "pending";
