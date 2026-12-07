@@ -345,10 +345,13 @@ tr.is-open .ps-ai-chev { transform: rotate(90deg); }
 
     .ps-ai-list, .ps-ai-list tbody, .ps-ai-list td { display: block; width: 100%; }
     .ps-ai-list colgroup { display: none; }
-    .ps-ai-list tr.ps-ai-row { display: grid; grid-template-columns: 1fr auto; gap: 4px 10px; padding: 12px 14px;
+    /* a bare 1fr grows to its longest unwrapped line, which pushed the amount off the screen */
+    .ps-ai-list tr.ps-ai-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 10px; padding: 12px 14px;
         position: relative; border-top: 1px solid var(--ai-line); }
     .ps-ai-list tbody tr.ps-ai-row:first-child { border-top: none; }
-    .ps-ai-list tr.ps-ai-row > td { padding: 0; border: none; }
+    .ps-ai-list tr.ps-ai-row > td { padding: 0; border: none; min-width: 0; }
+    /* no hover on a phone to read a shortened name by, so wrap it */
+    .ps-ai-list tr.ps-ai-row .ps-ai-ellipsis { white-space: normal; overflow-wrap: anywhere; }
     .ps-ai-list td.c-chk { position: absolute; top: 14px; right: 14px; width: auto; padding: 0; }
     .ps-ai-list td.c-wait { grid-column: 1 / -1; order: 0; }
     .ps-ai-list td.c-doc { grid-column: 1 / -1; padding-right: 30px; }
