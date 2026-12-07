@@ -1148,7 +1148,7 @@ def quick_apply_workflow_action(
 _HISTORY_FIELDS = [
     "name", "reference_doctype", "reference_name",
     "workflow_state", "completed_by", "completed_by_role", "modified",
-    "for_submitter",
+    "for_submitter", "creation",
 ]
 
 # How deep the scan goes before the document cap is applied. The cap counts vouchers, but the
@@ -1419,7 +1419,7 @@ def _state_fields() -> dict:
 
 
 def _moves_made(pairs) -> dict:
-    """((doctype, name), user) -> the latest thing that user did to that document, from the notes
+    """((doctype, name), user) -> what that user did to that document, oldest first, from the notes
     the engine writes: what happened, what they said, and when."""
     by_doctype: dict = {}
     for doctype, docname in pairs:
@@ -1437,9 +1437,18 @@ def _moves_made(pairs) -> dict:
             ):
                 outcome, note = read_move_comment(c.content)
                 if outcome:
-                    out[((c.reference_doctype, c.reference_name), c.owner)] = frappe._dict(
-                        outcome=outcome, note=note[:280], on=c.creation)
+                    out.setdefault(((c.reference_doctype, c.reference_name), c.owner), []).append(
+                        frappe._dict(outcome=outcome, note=note[:280], on=c.creation))
     return out
+
+
+def _move_of(moves: list, opened) -> dict:
+    """The move that closed the action opened at `opened`: the first one made from then on."""
+    if opened:
+        for move in moves:
+            if move.on >= opened:
+                return move
+    return moves[-1] if moves else frappe._dict()
 
 
 def _shape_history(rows, all_users=False):
@@ -1487,7 +1496,7 @@ def _shape_history(rows, all_users=False):
         key = (r.reference_doctype, r.reference_name)
         is_return = key in returns
         fact = facts.get(key) or frappe._dict()
-        move = moves.get((key, r.completed_by)) or frappe._dict()
+        move = _move_of(moves.get((key, r.completed_by)) or [], r.get("creation"))
         row = {
             "party": fact.get("party") or "",
             "amount_display": _format_amount(fact.get("amount"), fact.get("currency")),

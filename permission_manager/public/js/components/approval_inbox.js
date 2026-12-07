@@ -398,6 +398,7 @@ export class ApprovalInbox {
         this.wrapper.find(".ps-ai-sort").toggle(pending);
         this._paint_chips();
         this._paint_tiles();
+        this._paint_stock_note();
 
         if (pending) this._render();
         else if (tab === "requests") this._render_requests("mine");
@@ -486,7 +487,13 @@ export class ApprovalInbox {
         this.wrapper.find(".ps-ai-away-label").text(running ? __("Away: on") : __("Away"));
         this.wrapper.find(".ps-ai-away-btn").toggleClass("btn-warning", !!running).toggleClass("btn-default", !running);
         this.wrapper.find(".ps-ai-ctx-banner").html(parts.join(" ")).toggle(parts.length > 0);
-        this.wrapper.find(".ps-ai-stock-note").toggle(!!this._ctx.stock_entry_approver);
+        this._paint_stock_note();
+    }
+
+    // About the Pending list only: stock transfers do show under My Requests and Sent Back.
+    _paint_stock_note() {
+        this.wrapper.find(".ps-ai-stock-note")
+            .toggle(!!this._ctx.stock_entry_approver && this._active_tab === "pending");
     }
 
     // Only what waits on a decision is "pending"; the rest sits in closed sections underneath.

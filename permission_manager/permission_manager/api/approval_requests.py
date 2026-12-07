@@ -34,7 +34,7 @@ from permission_manager.permission_manager.api.approvals import (
     transaction_filter_value,
     transaction_label,
 )
-from permission_manager.permission_manager.api.inbox_rules import is_decision_action
+from permission_manager.permission_manager.api.inbox_rules import is_decision_action, offers_withdraw
 
 #: How many holders of one role are asked "may you open this?" before the count is reported as
 #: "N+": enough to say who to chase, bounded so a big role cannot slow the page.
@@ -471,9 +471,9 @@ def _waiting_requests(users: set, team: bool, light: int) -> list:
         state = acts[0].workflow_state or ""
         waiting_from = min(a.creation for a in acts)
         initial, initial_status = _initial_state(doctype, docname)
-        can_withdraw = bool(
-            not team and cint(fact.get("docstatus")) == 0 and open_acts
-            and initial is not None and initial_status == 0
+        can_withdraw = offers_withdraw(
+            doctype, team=team, docstatus=cint(fact.get("docstatus")), has_open_action=bool(open_acts),
+            has_draft_start=initial is not None and initial_status == 0,
         )
         is_return = key in returns
         rows.append({

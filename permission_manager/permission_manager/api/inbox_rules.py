@@ -208,6 +208,18 @@ def row_bucket(actions, meta, *, state_is_start: bool, docstatus: int, is_waitin
     return "optional"
 
 
+# Listed so their author can follow them, but moved on the Warehouse Dashboard only.
+_NO_WITHDRAW = {"Stock Entry"}
+
+
+def offers_withdraw(doctype: str, *, team: bool, docstatus: int, has_open_action: bool,
+                    has_draft_start: bool) -> bool:
+    """Whether My Requests offers to pull this document back to its first state."""
+    if doctype in _NO_WITHDRAW:
+        return False
+    return bool(not team and not _truthy(docstatus) and has_open_action and has_draft_start)
+
+
 # ─── What a workflow note says ───────────────────────────────────────────────
 
 _MOVED_RE = re.compile(r"Moved to\s*</strong>\s*<span[^>]*>(.*?)</span>", re.IGNORECASE | re.DOTALL)

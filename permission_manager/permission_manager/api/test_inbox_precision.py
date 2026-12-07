@@ -135,6 +135,22 @@ class TestRowBucket(TestCase):
         self.assertEqual(self.bucket(["Approve"], input_only=True, meta=meta), "decide")
 
 
+class TestWithdrawOffer(TestCase):
+    def offered(self, doctype=DOCTYPE, team=False, docstatus=0):
+        return inbox_rules.offers_withdraw(
+            doctype, team=team, docstatus=docstatus, has_open_action=True, has_draft_start=True)
+
+    def test_my_own_waiting_document_can_be_pulled_back(self):
+        self.assertTrue(self.offered())
+
+    def test_not_my_teams_and_not_a_submitted_one(self):
+        self.assertFalse(self.offered(team=True))
+        self.assertFalse(self.offered(docstatus=1))
+
+    def test_listing_stock_transfers_adds_no_way_to_withdraw_them(self):
+        self.assertFalse(self.offered(doctype="Stock Entry"))
+
+
 # ─── The pending list ────────────────────────────────────────────────────────
 
 def transition(state, action, next_state, role="Approver"):
@@ -416,19 +432,23 @@ class TestMoveComment(TestCase):
 
 
 class TestHistoryRows(Patching):
-    def shape(self, readable):
+    def move(self, day, to, note="ok"):
+        return frappe._dict(
+            reference_doctype=DOCTYPE, reference_name="PO-1", owner=ME,
+            creation=datetime.datetime(2026, 11, day),
+            content="<strong>Moved to</strong> <span>%s</span><strong>Note:</strong> <em>%s</em>" % (to, note))
+
+    def shape(self, readable, moves=None):
         row = frappe._dict(name="ACT-1", reference_doctype=DOCTYPE, reference_name="PO-1",
                            workflow_state="Pending", completed_by=ME, completed_by_role="Approver",
+                           creation=datetime.datetime(2026, 11, 1),
                            modified=datetime.datetime(2026, 11, 1), for_submitter=OTHER, event_count=1)
-        comment = frappe._dict(
-            reference_doctype=DOCTYPE, reference_name="PO-1", owner=ME,
-            creation=datetime.datetime(2026, 11, 3),
-            content="<strong>Moved to</strong> <span>Approved</span><strong>Note:</strong> <em>ok</em>")
+        comments = moves or [self.move(3, "Approved")]
 
         def get_all(doctype, **kwargs):
             if doctype == DOCTYPE:
                 return [frappe._dict(name="PO-1", workflow_state="Cancelled")]
-            return [comment] if doctype == "Comment" else []
+            return comments if doctype == "Comment" else []
 
         meta = mock.MagicMock()
         meta.has_field.return_value = True
@@ -454,6 +474,19 @@ class TestHistoryRows(Patching):
         self.assertEqual((row["party"], row["amount_display"], row["note"]), ("", "", ""))
         # nor where it has got to since
         self.assertEqual(row["current_state"], "")
+
+    def test_the_result_is_that_of_the_step_in_the_row(self):
+        """I moved it twice: the row for the earlier step must not show the later result."""
+        row = self.shape(readable=True, moves=[self.move(2, "Checked", "first"),
+                                               self.move(5, "Approved", "second")])
+        self.assertEqual((row["outcome"], row["note"]), ("Checked", "first"))
+        self.assertIn("2026-11-02", row["date"])
+
+    def test_an_earlier_move_is_not_the_result_of_a_later_step(self):
+        earlier = self.move(1, "Sent")
+        earlier.creation = datetime.datetime(2026, 10, 20)
+        row = self.shape(readable=True, moves=[earlier, self.move(4, "Approved")])
+        self.assertEqual(row["outcome"], "Approved")
 
     def test_where_it_is_now(self):
         self.assertEqual(self.shape(readable=True)["current_state"], "Cancelled")
