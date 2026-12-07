@@ -948,8 +948,8 @@ export class ApprovalInbox {
         });
     }
 
-    // The chain on one line (✓ done — ● where it is — ○ still to come), then three one-line
-    // toggles: what happened, in order; who can act now; everyone on this chain.
+    // The chain on one line (✓ done — ● where it is — ○ still to come), then two one-line
+    // toggles: what happened, in order; who can act now.
     _paint_lifecycle($life, d, opts) {
         opts = opts || {};
         const chain = d.chain || [];
@@ -1010,21 +1010,7 @@ export class ApprovalInbox {
             ).join(""), false);
         }
 
-        // every step's people, not only the step it is at: who raises it, who approves after
-        let everyone = "";
-        const later = chain.filter((ph) => ph.status !== "current" && ((ph.holders || []).length || ph.by));
-        if (later.length) {
-            everyone = toggle(__("Everyone on this chain"), chain.length, chain.map((ph) => {
-                const tag = ph.status === "done" ? __("done") : ph.status === "current" ? __("now") : __("next");
-                const people = ph.status === "done" && ph.by
-                    ? __("by {0}", [esc(ph.by)])
-                    : (ph.holders || []).map((h) => `<b>${esc(h.role)}</b> <span class="text-muted">(${h.count})</span> ${names(h.users)}`).join("; ");
-                return `<div class="ps-ai-who-line"><span class="ps-ai-who-tag">${tag}</span> <b>${esc(ph.state)}</b>${
-                    people ? " · " + people : ""}</div>`;
-            }).join(""), false);
-        }
-
-        $life.html(`<div class="ps-ai-life-chain">${steps}</div>${trail}${holders}${everyone}`);
+        $life.html(`<div class="ps-ai-life-chain">${steps}</div>${trail}${holders}`);
         $life.find(".ps-ai-who-toggle").on("click keypress", function (e) {
             if (e.type === "keypress" && e.which !== 13 && e.which !== 32) return;
             e.stopPropagation();
@@ -1035,95 +1021,104 @@ export class ApprovalInbox {
     }
 
     // ── Detail panel ──────────────────────────────────────────────────────────
-    // Who it is with and for how much, where it is in its approval chain, the key facts, what
-    // the person who raised it wrote, the lines with their taxes and total, the files, and the
-    // latest activity. Read with the viewer's own permissions; used by Pending and My Requests.
+    // Where it is in its approval chain, then its key fields; used by Pending and My Requests.
+    // Two boxes on purpose: each loader replaces the whole of the box it is given.
 
     _render_detail($box, item) {
-        $box.html(`<div class="ps-ai-dcard is-loading"><span class="text-muted">${__("Loading details…")}</span></div>`);
-        Promise.all([
-            _call(API + "approvals.get_document_lifecycle", { doctype: item.doctype, docname: item.docname }),
-            _call(API + "approval_preview.get_approval_preview", { doctype: item.doctype, docname: item.docname }),
-        ]).then(([life, prev]) => {
-            const L = (life.ok && life.message) || {};
-            const P = (prev.ok && prev.message) || {};
-            if (!life.ok && !prev.ok) {
-                $box.html(`<div class="ps-ai-dcard"><span class="text-muted">${esc(prev.error || __("Could not load the details."))}</span></div>`);
-                return;
-            }
-            const H = P.header || {};
-            const initials = (name) => esc(String(name || "?").trim().split(/\s+/).slice(0, 2).map((w) => w[0]).join("").toUpperCase());
+        $box.html(`<div class="ps-ai-dcard"><div class="ps-ai-life"></div><div class="ps-ai-fields"></div></div>`);
+        this._load_lifecycle($box.find(".ps-ai-life"), item);
+        this._load_preview($box.find(".ps-ai-fields"), item.doctype, item.docname);
+    }
 
-            // header
-            const meta = (H.facts || []).map((f) => `<span><span class="ps-ai-dim">${esc(f.label)}</span> ${esc(f.value)}</span>`).join("");
-            let html = `
-                <div class="ps-ai-dhead">
-                    <div class="ps-ai-dhead-main">
-                        <div class="ps-ai-dlabel">${esc(H.party_label || item.transaction || item.doctype)}</div>
-                        <div class="ps-ai-dparty">${esc(H.party || item.party || item.docname)}</div>
-                        <div class="ps-ai-dmeta">${meta}</div>
-                    </div>
-                    ${H.total ? `<div class="ps-ai-dtotal">
-                        <div class="ps-ai-dlabel">${esc(H.total_label)}</div>
-                        <div class="ps-ai-dtotal-num">${esc(H.total)}</div>
-                    </div>` : ""}
-                </div>`;
+    // The document's key fields. Read through frappe.client.get, which checks the document
+    // itself and strips the fields above the viewer's level.
+    _load_preview($container, doctype, docname) {
+        const failed = () => $container.html(
+            `<span class="text-muted">${__("Could not load document.")}</span>`);
+        frappe.model.with_doctype(doctype, () => frappe.call({
+            method: "frappe.client.get",
+            args: { doctype, name: docname },
+            callback: (r) => {
+                const doc  = r && r.message;
+                const meta = frappe.get_meta(doctype);
+                if (!doc || !meta) return failed();
 
-            // the chain on one line and its toggles, as before
-            html += `<div class="ps-ai-life ps-ai-dlife"></div>`;
+                const SKIP_TYPES = new Set([
+                    "Section Break","Column Break","HTML","Button","Tab Break",
+                    "Code","JSON","Long Text","Small Text","Text","Text Editor","Signature",
+                    "Attach","Attach Image","Barcode","Geolocation",
+                    "Table","Table MultiSelect","Password",
+                ]);
+                // Noisy / technical fieldnames that clutter the preview
+                const SKIP_NAMES = new Set([
+                    "exchange_rate","conversion_rate","base_exchange_rate",
+                    "naming_series","amended_from","amended_to",
+                    "docstatus","idx","owner","modified","modified_by","creation","name",
+                    "workflow_state","letter_head","select_print_heading",
+                    "tc_name","terms","taxes_and_charges","shipping_rule",
+                    "discount_amount","additional_discount_percentage",
+                    "apply_discount_on","in_words","base_in_words",
+                    "language","meta_image","status_field","source",
+                    // base/system fields common across ERPNext doctypes
+                    "base_grand_total","base_net_total","base_total","base_tax_withholding_net_total",
+                    "outstanding_amount","debit_to","credit_to","against_expense_account",
+                    "against_income_account","remarks","user_remark","instructions",
+                    "total_advance","total_taxes_and_charges","total_billing_amount",
+                    "update_stock","set_warehouse","set_target_warehouse",
+                    "scan_barcode","barcode","image","company_address_display","customer_address",
+                    "contact_display","contact_email","contact_mobile",
+                    "shipping_address_name","billing_address",
+                ]);
 
-            // key facts
-            if ((P.facts || []).length) {
-                html += `<div class="ps-ai-facts">${P.facts.map((f) => `
-                    <div class="ps-ai-fact"><div class="ps-ai-dlabel">${esc(f.label)}</div><div class="ps-ai-fact-val">${esc(f.value)}</div></div>`).join("")}</div>`;
-            }
+                // Priority: in_preview → bold → in_list_view → any visible field
+                const candidates = meta.fields.filter((f) =>
+                    !SKIP_TYPES.has(f.fieldtype) &&
+                    !SKIP_NAMES.has(f.fieldname) &&
+                    !f.hidden &&
+                    !f.print_hide &&
+                    doc[f.fieldname] != null &&
+                    doc[f.fieldname] !== ""
+                );
+                const priority = (f) => f.in_preview ? 0 : f.bold ? 1 : f.in_list_view ? 2 : 3;
+                candidates.sort((a, b) => priority(a) - priority(b));
 
-            // what the person who raised it wrote
-            (P.notes || []).forEach((n) => {
-                html += `<div class="ps-ai-note"><div class="ps-ai-dlabel">${esc(n.label)}</div><div class="ps-ai-note-text">${esc(n.text)}</div></div>`;
-            });
+                const _strip_html = (s) => {
+                    const d = document.createElement("div");
+                    d.innerHTML = s;
+                    return d.textContent || d.innerText || s;
+                };
+                const _fmt_val = (f, val) => {
+                    if (f.fieldtype === "Check")
+                        return val ? __("Yes") : __("No");
+                    if (f.fieldtype === "Date")
+                        return frappe.datetime.str_to_user(val) || val;
+                    if (f.fieldtype === "Datetime")
+                        return frappe.datetime.str_to_user(val) || val;
+                    if (["Currency","Float","Int","Percent"].includes(f.fieldtype))
+                        return _strip_html(frappe.format(val, f, {}, doc) || String(val));
+                    if (typeof val === "object" || Array.isArray(val))
+                        return null; // skip complex objects
+                    return String(val);
+                };
 
-            // files as cards: type, name, size; view in a new tab or download
-            const files = P.attachments || [];
-            html += `<div class="ps-ai-dsection">
-                <div class="ps-ai-dsection-title">${__("Attachments")} <span class="ps-ai-count">${files.length}</span></div>
-                ${files.length ? `<div class="ps-ai-files">${files.map((f) => {
-                    const ext = String(f.ext || "").toLowerCase();
-                    const kind = ext === "pdf" ? "is-pdf"
-                        : ["png", "jpg", "jpeg", "gif", "webp"].includes(ext) ? "is-img"
-                        : ["xls", "xlsx", "csv"].includes(ext) ? "is-sheet"
-                        : ["doc", "docx"].includes(ext) ? "is-doc" : "is-file";
-                    return `<div class="ps-ai-file">
-                        <span class="ps-ai-file-icon ${kind}">${esc((ext || "file").slice(0, 4).toUpperCase())}</span>
-                        <div class="ps-ai-file-main">
-                            <div class="ps-ai-ellipsis ps-ai-file-name" title="${esc(f.file_name)}">${esc(f.file_name)}</div>
-                            <div class="ps-ai-dim">${esc([ext.toUpperCase(), f.size].filter(Boolean).join(" · "))}</div>
-                        </div>
-                        <a class="ps-ai-file-act" href="${esc(f.file_url)}" target="_blank" rel="noopener" title="${__("View")}">${frappe.utils.icon("view", "sm")}</a>
-                        <a class="ps-ai-file-act" href="${esc(f.file_url)}" download title="${__("Download")}">${frappe.utils.icon("down", "sm")}</a>
-                    </div>`;
-                }).join("")}</div>` : `<div class="ps-ai-dim">${__("No files attached.")}</div>`}
-            </div>`;
+                const rows = candidates.slice(0, 8)
+                    .map((f) => {
+                        const rendered = _fmt_val(f, doc[f.fieldname]);
+                        if (rendered === null) return "";
+                        return `<div class="ps-ai-prev-row">
+                            <span class="ps-ai-prev-label">${esc(__(f.label || f.fieldname))}</span>
+                            <span class="ps-ai-prev-val">${esc(rendered)}</span>
+                        </div>`;
+                    })
+                    .filter(Boolean);
 
-            // latest activity: comments and workflow notes
-            const comments = (P.comments || []).filter((c) =>
-                !(c.type === "Workflow" && /Moved to/.test(c.text) && !/(Note|Reason):/.test(c.text)));
-            if (comments.length) {
-                html += `<div class="ps-ai-dsection">
-                    <div class="ps-ai-dsection-title">${__("Activity")}</div>
-                    <div class="ps-ai-activity">${comments.map((c) => `
-                        <div class="ps-ai-act">
-                            <span class="ps-ai-avatar">${initials(c.by)}</span>
-                            <div class="ps-ai-act-main"><b>${esc(c.by)}</b> <span class="ps-ai-act-text">${esc(c.text)}</span></div>
-                            <span class="ps-ai-dim ps-ai-act-on">${esc(c.on)}</span>
-                        </div>`).join("")}</div>
-                </div>`;
-            }
-
-            html += `<div class="ps-ai-dfoot"><a href="${esc(item.doc_url)}" target="_blank">${__("Open {0}", [esc(item.docname)])} →</a></div>`;
-            $box.html(`<div class="ps-ai-dcard">${html}</div>`);
-            this._paint_lifecycle($box.find(".ps-ai-dlife"), L, {});
-        });
+                $container.html(rows.length
+                    ? `<div class="ps-ai-prev-grid">${rows.join("")}</div>`
+                    : `<span class="text-muted">${__("No key fields to preview.")}</span>`
+                );
+            },
+            error: failed,
+        }));
     }
 
     // ── Single action with comment dialog ─────────────────────────────────────

@@ -270,15 +270,7 @@ tr.is-open .ps-ai-chev { transform: rotate(90deg); }
 /* detail panel */
 .ps-ai-list tr.ps-ai-detail-row > td { padding: 0 14px 14px 50px; border-top: none; background: var(--ai-soft); }
 .ps-ai-dcard { border-radius: 12px; background: var(--ai-card); border: 1px solid var(--ai-line); padding: 18px 20px; cursor: default; }
-.ps-ai-dcard.is-loading { padding: 14px 20px; }
-.ps-ai-dhead { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; }
-.ps-ai-dhead-main { min-width: 0; }
-.ps-ai-dlabel { font-size: 12px; color: var(--ai-muted); }
-.ps-ai-dparty { font-size: 17px; font-weight: 600; margin: 2px 0 6px; }
-.ps-ai-dmeta { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 12px; }
 .ps-ai-dim { color: var(--ai-muted); }
-.ps-ai-dtotal { text-align: right; white-space: nowrap; }
-.ps-ai-dtotal-num { font-size: 24px; font-weight: 700; font-variant-numeric: tabular-nums; }
 .ps-ai-steps-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 16px 0 4px; }
 .ps-ai-step { font-weight: 500; }
 .ps-ai-step.is-clickable { cursor: pointer; }
@@ -289,18 +281,7 @@ tr.is-open .ps-ai-chev { transform: rotate(90deg); }
 .ps-ai-people { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 .ps-ai-person { display: inline-flex; align-items: center; gap: 6px; padding: 2px 10px 2px 2px; border-radius: 999px;
     background: var(--ai-card); border: 1px solid var(--ai-line); font-size: 12px; }
-.ps-ai-avatar { display: inline-flex; align-items: center; justify-content: center; flex: none;
-    width: 24px; height: 24px; border-radius: 50%; background: var(--ai-blue-bg); color: var(--ai-blue);
-    font-size: 10px; font-weight: 700; }
-.ps-ai-facts { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 8px; margin-top: 16px; }
-.ps-ai-fact { padding: 8px 12px; border-radius: 10px; background: var(--ai-soft); min-width: 0; }
-.ps-ai-fact-val { font-weight: 500; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ps-ai-note { margin-top: 14px; padding: 10px 12px; border-radius: 10px; background: var(--ai-amber-bg); }
-.ps-ai-note .ps-ai-dlabel { color: var(--ai-amber); font-weight: 600; }
-.ps-ai-note-text { white-space: pre-wrap; margin-top: 3px; }
 .ps-ai-dsection { margin-top: 18px; }
-.ps-ai-dsection-title { display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600;
-    color: var(--ai-muted); margin-bottom: 8px; text-transform: uppercase; letter-spacing: .04em; }
 .ps-ai-lines-wrap { border: 1px solid var(--ai-line); border-radius: 10px; overflow: hidden; overflow-x: auto; }
 .ps-ai-lines { width: 100%; border-collapse: collapse; font-size: 13px; }
 .ps-ai-lines th { background: var(--ai-soft); color: var(--ai-muted); font-size: 12px; font-weight: 600;
@@ -311,27 +292,6 @@ tr.is-open .ps-ai-chev { transform: rotate(90deg); }
 .ps-ai-lines tfoot td.is-num { color: var(--ai-text); }
 .ps-ai-lines tfoot tr.is-strong td { color: var(--ai-text); font-weight: 700; font-size: 14px; border-top: 2px solid var(--ai-line); }
 .ps-ai-more-lines { font-size: 12px; margin-top: 6px; }
-.ps-ai-files { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; }
-.ps-ai-file { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-radius: 10px;
-    border: 1px solid var(--ai-line); background: var(--ai-card); min-width: 0; transition: border-color .12s ease; }
-.ps-ai-file:hover { border-color: var(--ai-blue); }
-.ps-ai-file-icon { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 38px; height: 38px;
-    border-radius: 9px; font-size: 10px; font-weight: 800; letter-spacing: .03em; background: var(--ai-soft); color: var(--ai-muted); }
-.ps-ai-file-icon.is-pdf { background: var(--ai-red-bg); color: var(--ai-red); }
-.ps-ai-file-icon.is-img { background: var(--ai-violet-bg); color: var(--ai-violet); }
-.ps-ai-file-icon.is-sheet { background: var(--ai-green-bg); color: var(--ai-green); }
-.ps-ai-file-icon.is-doc { background: var(--ai-blue-bg); color: var(--ai-blue); }
-.ps-ai-file-main { flex: 1; min-width: 0; font-size: 12px; }
-.ps-ai-file-name { font-size: 13px; font-weight: 500; }
-.ps-ai-file-act { display: inline-flex; padding: 6px; border-radius: 8px; color: var(--ai-muted) !important; }
-.ps-ai-file-act:hover { background: var(--ai-soft); color: var(--ai-text) !important; }
-.ps-ai-activity { display: flex; flex-direction: column; gap: 2px; }
-.ps-ai-act { display: flex; align-items: flex-start; gap: 10px; padding: 6px 0; }
-.ps-ai-act-main { flex: 1; min-width: 0; line-height: 1.45; }
-.ps-ai-act-text { color: var(--ai-text); }
-.ps-ai-act-on { white-space: nowrap; font-size: 12px; }
-.ps-ai-dfoot { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--ai-line); text-align: right; font-size: 12px; }
-.ps-ai-dfoot a { font-weight: 600; color: var(--ai-blue); }
 
 /* the other tabs keep their tables, dressed as cards */
 .ps-ai-modern .ps-ai-table-wrap { background: var(--ai-card); border: 1px solid var(--ai-line); border-radius: 12px; overflow: hidden; overflow-x: auto; }
@@ -400,16 +360,8 @@ tr.is-open .ps-ai-chev { transform: rotate(90deg); }
     .ps-ai-list tr.ps-ai-detail-row { display: block; }
     .ps-ai-list tr.ps-ai-detail-row > td { padding: 0 10px 12px; }
     .ps-ai-dcard { padding: 14px; }
-    .ps-ai-dhead { flex-direction: column; }
-    .ps-ai-dtotal { text-align: left; }
-    .ps-ai-files { grid-template-columns: 1fr; }
     .ps-ai-two { grid-template-columns: 1fr; gap: 0; }
     .ps-ai-sec-note { display: none; }
 }
 
-/* detail: the chain on one line with its toggles, compact like the earlier design */
-.ps-ai-dcard .ps-ai-dlife { margin: 14px 0 0; padding: 12px 14px; border-radius: 10px; background: var(--ai-soft, #f4f5f6); }
-.ps-ai-dcard .ps-ai-dlife .ps-ai-life-chain { margin-bottom: 6px; }
-.ps-ai-dcard .ps-ai-dlife .ps-ai-who { border-top: 1px solid var(--ai-line, #e5e7eb); padding: 6px 0 0; margin-top: 6px; }
 .ps-ai-who-line { font-size: 12px; padding: 2px 0; line-height: 1.5; }
-.ps-ai-who-tag { display: inline-block; min-width: 36px; font-size: 11px; color: var(--ai-muted, #6b7280); }

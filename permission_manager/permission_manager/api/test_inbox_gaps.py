@@ -311,19 +311,6 @@ class TestInitiator(InboxCase):
         self.assertIn(U_A, to)
         self.assertIn(U_B, to)
 
-    def test_preview_shows_the_remarks_and_attachments(self):
-        from permission_manager.permission_manager.api.approval_preview import get_approval_preview
-
-        name = self.raise_doc()
-        frappe.get_doc({"doctype": "File", "file_name": "quote.txt", "content": "quote",
-                        "attached_to_doctype": DT, "attached_to_name": name, "is_private": 1}).insert(
-            ignore_permissions=True)
-        frappe.set_user(U_A)
-        data = get_approval_preview(DT, name)
-        frappe.set_user("Administrator")
-        self.assertTrue(any("Doha" in n["text"] for n in data["notes"]))
-        self.assertTrue(any("quote" in (f["file_name"] or "") for f in data["attachments"]))
-
     def test_light_request_list_is_a_count(self):
         from permission_manager.permission_manager.api.approval_requests import get_my_requests
 
