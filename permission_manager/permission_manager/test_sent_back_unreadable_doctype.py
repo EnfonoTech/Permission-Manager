@@ -55,6 +55,10 @@ class TestSentBackSkipsUnreadableTypes(unittest.TestCase):
             ),
             patch.object(approvals, "_sent_back_reason", return_value={}),
             patch.object(approvals, "_returns_among", return_value=set()),
+            # the per-document access check and the party/amount facts have their own tests; here
+            # every listed document is one the user may open, with nothing more to say about it
+            patch.object(approvals, "_documents_user_can_open", side_effect=lambda pairs, user=None: set(pairs)),
+            patch.object(approvals, "_doc_facts", return_value={}),
             patch.object(approvals, "transaction_label", side_effect=lambda doctype, is_return: doctype),
             patch.object(approvals, "transaction_filter_value", side_effect=lambda doctype, is_return: doctype),
             patch.object(frappe, "get_meta", return_value=meta),
