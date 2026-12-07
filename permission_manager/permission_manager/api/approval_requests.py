@@ -514,11 +514,12 @@ def _waiting_requests(users: set, team: bool, light: int) -> list:
 # A transition added afterwards (or a template no transition covers) leaves the document at an
 # approval step with no row at all: on nobody's page, and nothing ever said so.
 
-def stranded_documents(workflow: str = None, owners=None, limit: int = 500) -> list:
+def stranded_documents(workflow: str = None, owners=None, limit: int = 500, doctype: str = None,
+                       names=None) -> list:
     """Documents sitting at a step somebody decides at, with no open PM Workflow Action.
 
     Each row: name, owner, creation, state, doctype, workflow. `owners` narrows to documents those
-    users raised.
+    users raised; `doctype` and `names` narrow to the documents asked about.
     """
     workflows = frappe.get_all("PM Workflow", filters={"is_active": 1},
                                fields=["name", "document_type", "workflow_state_field"])
@@ -529,7 +530,7 @@ def stranded_documents(workflow: str = None, owners=None, limit: int = 500) -> l
 
     out = []
     for wf in workflows:
-        if workflow and wf.name != workflow:
+        if (workflow and wf.name != workflow) or (doctype and wf.document_type != doctype):
             continue
         field = wf.workflow_state_field or "workflow_state"
         states = frappe.get_all("PM Workflow Document State", filters={"parent": wf.name},
@@ -548,8 +549,10 @@ def stranded_documents(workflow: str = None, owners=None, limit: int = 500) -> l
             if row.state in deciding:
                 by_status.setdefault(cint(row.doc_status), []).append(row.state)
 
-        for status, names in by_status.items():
-            filters = {field: ["in", names], "docstatus": status}
+        for status, at_states in by_status.items():
+            filters = {field: ["in", at_states], "docstatus": status}
+            if names is not None:
+                filters["name"] = ["in", list(names)]
             if owners is not None:
                 filters["owner"] = ["in", list(owners)]
             try:

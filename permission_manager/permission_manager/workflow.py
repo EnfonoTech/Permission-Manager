@@ -20,6 +20,8 @@ from frappe.model.docstatus import DocStatus
 from frappe.model.document import Document
 from frappe.utils import cint, escape_html, today
 
+from permission_manager.permission_manager.api.inbox_rules import requires_comment
+
 
 # ─── Doctype allow-list cache ─────────────────────────────────────────────────
 # Keeps a Redis-cached set of doctypes that have at least one active PM Workflow.
@@ -411,6 +413,9 @@ def get_transitions(
     transitions = get_allowed_transitions_for_user(
         workflow_doc.name, current_state, frappe.session.user, doc
     )
+    # the form asks for a reason by the same rule apply_workflow refuses by
+    for t in transitions:
+        t["requires_comment"] = requires_comment(t.get("action"), t)
     # Administrator is unrestricted: don't gate on transition conditions
     # (e.g. the warehouse-User-Permission checks on Stock Entry accept/reject),
     # so admin can see and act on every pending document.
@@ -648,7 +653,13 @@ def get_open_return_adhoc_action(doc, current_state: str, user: str):
 # ─── Workflow application ─────────────────────────────────────────────────────
 
 @frappe.whitelist()
-def apply_workflow(doc, action: str, comment: str = None, priority: str = None):
+def apply_workflow(doc, action: str, comment: str = None, priority: str = None,
+                   enforce_reason: int = 0):
+    """Move a document by one workflow action.
+
+    `enforce_reason` (sent by the document form) refuses a reject or return with no comment.
+    Routes with nowhere to type one, such as a bulk run or an e-mailed link, do not send it.
+    """
     doc = frappe.get_doc(frappe.parse_json(doc))
     doc.load_from_db()
     if priority:
@@ -696,6 +707,10 @@ def apply_workflow(doc, action: str, comment: str = None, priority: str = None):
 
     if not has_approval_access(user, doc, transition):
         frappe.throw(_("Self-approval is not allowed for this action."))
+
+    if cint(enforce_reason) and not (comment or "").strip() and requires_comment(action, transition):
+        frappe.throw(_("Give a reason for {0}: it is sent to the person who raised {1}.").format(
+            frappe.bold(_(action)), doc.name), title=_("Reason required"))
 
     is_return = bool(transition.get("is_return_for_correction"))
 
@@ -870,6 +885,13 @@ def reassign_workflow_approver(
     if not allowed_roles.intersection(set(frappe.get_roles())):
         frappe.throw(_("Only System Managers or HR Managers can reassign approvers."))
 
+    # the role alone is not sight of the document: ask before anything about it is said back
+    if not frappe.has_permission(doctype, "read", doc=docname):
+        frappe.throw(
+            _("You do not have permission to open {0} {1}.").format(_(doctype), docname),
+            frappe.PermissionError,
+        )
+
     # Find the open workflow action for this document
     action_name = frappe.db.get_value(
         "PM Workflow Action",
@@ -994,7 +1016,7 @@ def get_pending_workflow_action(doctype: str, docname: str) -> dict | None:
         as_dict=True,
     )
     if not action:
-        return None
+        return _stranded_notice(doctype, docname)
 
     if action.assigned_to:
         action["assigned_to_name"] = frappe.db.get_value("User", action.assigned_to, "full_name")
@@ -1025,6 +1047,23 @@ def get_pending_workflow_action(doctype: str, docname: str) -> dict | None:
         frappe.clear_last_message()
 
     return action
+
+
+def _stranded_notice(doctype: str, docname: str) -> dict | None:
+    """Waiting at an approval step with no action row, so on nobody's approvals page. My Requests
+    flagged such a document; its own form showed nothing at all."""
+    from .api.approval_requests import stranded_documents
+    from .api.approvals import _hidden_doctypes
+
+    try:
+        # a type kept off the approvals page is handled somewhere else
+        if doctype in _hidden_doctypes():
+            return None
+        found = stranded_documents(doctype=doctype, names=[docname])
+    except Exception:
+        frappe.clear_last_message()
+        return None
+    return {"stranded": 1, "workflow_state": found[0].state} if found else None
 
 
 # ─── Bulk approval ────────────────────────────────────────────────────────────

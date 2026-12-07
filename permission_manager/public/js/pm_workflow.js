@@ -262,6 +262,20 @@ function _load_pending_approver_info(frm, ticket) {
 				return;
 			}
 
+			// Waiting at an approval step with no approval open: it is on nobody's approvals page,
+			// and an empty space here read as "nothing is pending". There is no row to reassign.
+			if (action.stranded) {
+				_pm_clear_approver_banner();
+				frm.remove_custom_button(__("Reassign Approver"), __("Workflow"));
+				frm.$wrapper.find(".page-head").after($(`
+					<div class="pm-approver-info pm-approver-stuck">
+						${frappe.utils.icon("alert", "xs")}
+						<strong>${__("No approval is open for this document, so it is on nobody's approvals page. Contact your System Manager.")}</strong>
+					</div>
+				`));
+				return;
+			}
+
 			const assigned_to   = action.assigned_to;
 			const assigned_name = action.assigned_to_name || (assigned_to || "").split("@")[0];
 			const pending_roles = action.pending_roles || [];
@@ -452,7 +466,8 @@ function _override_document_status(frm, current_state, workflow_state_field, tic
 // ─── Comment dialog before applying transition ───────────────────────────────
 
 function _open_comment_dialog(frm, transition) {
-	const require_comment = !!transition.require_comment;
+	// the server decides (Require Comment, return for correction, or a reject)
+	const require_comment = !!(transition.requires_comment || transition.require_comment);
 
 	const d = new frappe.ui.Dialog({
 		title: __("Workflow Action: {0}", [transition.action]),
@@ -473,13 +488,13 @@ function _open_comment_dialog(frm, transition) {
 				label: __("Comment"),
 				reqd: require_comment,
 				description: require_comment
-					? __("A comment is required for this transition.")
+					? __("A reason is required for this action.")
 					: __("Optional"),
 			},
 		],
 		primary_action_label: __("Apply"),
 		primary_action(values) {
-			if (require_comment && !values.comment) {
+			if (require_comment && !(values.comment || "").trim()) {
 				frappe.msgprint(__("Comment is required."));
 				return;
 			}
@@ -500,6 +515,7 @@ function _apply_workflow_with_comment(frm, action, comment, priority) {
 			action: action,
 			comment: comment || "",
 			priority: priority || "",
+			enforce_reason: 1,
 		},
 		callback(r) {
 			frappe.dom.unfreeze();

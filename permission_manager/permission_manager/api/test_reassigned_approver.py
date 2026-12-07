@@ -106,9 +106,9 @@ class _Base(FrappeTestCase):
         )
         self.doc = frappe._dict({"doctype": self.ref_doctype, "name": self.ref_name, "owner": "Administrator"})
 
-    def _supplying(self, role, caller_roles=None, can_edit=True):
+    def _supplying(self, role, caller_roles=None, can_edit=True, can_read=True):
         """Transitions for the test's step supplied in memory; optionally a fixed caller role set,
-        and whether the new approver may edit the document."""
+        whether the caller may open the document and the new approver may edit it."""
         real_get_all, real_get_roles, state = frappe.get_all, frappe.get_roles, self.state
 
         def fake_get_all(doctype, *args, **kwargs):
@@ -121,11 +121,14 @@ class _Base(FrappeTestCase):
                 return list(caller_roles)
             return real_get_roles(user)
 
+        def fake_has_permission(doctype, ptype="read", *args, **kwargs):
+            return can_edit if ptype == "write" else can_read
+
         stack = ExitStack()
         stack.enter_context(patch.object(frappe, "get_all", side_effect=fake_get_all))
         if caller_roles is not None:
             stack.enter_context(patch.object(frappe, "get_roles", side_effect=fake_get_roles))
-            stack.enter_context(patch.object(frappe, "has_permission", return_value=can_edit))
+            stack.enter_context(patch.object(frappe, "has_permission", side_effect=fake_has_permission))
             stack.enter_context(patch.object(frappe.db, "commit"))
             stack.enter_context(patch.object(frappe, "sendmail"))
         return stack

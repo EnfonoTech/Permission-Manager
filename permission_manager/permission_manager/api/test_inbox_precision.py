@@ -581,3 +581,127 @@ class TestActingForSomebodyIsRecorded(Patching):
 
     def test_an_approver_in_their_own_right_is_not(self):
         self.assertEqual(self.note(["Approver"], OTHER), "")
+
+
+# ─── A reject from the document form says why ────────────────────────────────
+
+class Moved(Exception):
+    """The engine got as far as writing the new state."""
+
+
+class TestReasonOnTheForm(Patching):
+    def apply(self, action, **kwargs):
+        doc = FakeDoc(doctype=DOCTYPE, name="PO-1", workflow_state="Pending",
+                      load_from_db=lambda: None, set=mock.MagicMock(side_effect=Moved))
+        self.patch(frappe, "session", frappe._dict(user=ME))
+        self.patch(frappe, "parse_json", lambda value: value)
+        self.patch(frappe, "get_doc", lambda *a, **k: doc)
+        self.patch(engine_workflow, "get_workflow",
+                   lambda *a, **k: frappe._dict(name="WF", workflow_state_field="workflow_state"))
+        self.patch(engine_workflow, "get_open_return_adhoc_action", lambda *a: None)
+        self.patch(engine_workflow, "get_transitions",
+                   lambda *a, **k: [transition("Pending", "Approve", "Approved"),
+                                    transition("Pending", "Reject", "Rejected")])
+        self.patch(engine_workflow, "has_approval_access", lambda *a: True)
+        engine_workflow.apply_workflow(doc, action, **kwargs)
+
+    def test_the_form_cannot_reject_without_a_reason(self):
+        with self.assertRaises(frappe.ValidationError):
+            self.apply("Reject", comment="   ", enforce_reason=1)
+
+    def test_a_reason_lets_the_reject_through(self):
+        with self.assertRaises(Moved):
+            self.apply("Reject", comment="Wrong supplier", enforce_reason=1)
+
+    def test_an_approval_needs_none(self):
+        with self.assertRaises(Moved):
+            self.apply("Approve", enforce_reason=1)
+
+    def test_routes_with_nowhere_to_type_one_are_left_alone(self):
+        with self.assertRaises(Moved):
+            self.apply("Reject")
+
+    def test_the_form_is_told_which_actions_need_one(self):
+        doc = FakeDoc(doctype=DOCTYPE, name="PO-1", workflow_state="Pending", docstatus=0,
+                      is_new=lambda: False)
+        workflow_doc = frappe._dict(name="WF", workflow_state_field="workflow_state",
+                                    states=[], transitions=[])
+        self.patch(frappe, "session", frappe._dict(user=ME))
+        self.patch(frappe, "get_doc", lambda *a, **k: workflow_doc)
+        self.patch(engine_workflow, "get_allowed_transitions_for_user",
+                   lambda *a: [transition("Pending", "Approve", "Approved"),
+                               transition("Pending", "Reject", "Rejected")])
+        self.patch(engine_workflow, "is_transition_condition_satisfied", lambda *a: True)
+        offered = engine_workflow.get_transitions(doc, "WF")
+        self.assertEqual({t.action: t.get("requires_comment") for t in offered},
+                         {"Approve": False, "Reject": True})
+
+
+# ─── The form says when nobody has been asked ────────────────────────────────
+
+class TestFormWarnsWhenNoApprovalIsOpen(Patching):
+    def banner(self, stranded, hidden=()):
+        self.looked_for = None
+
+        def stranded_documents(**kwargs):
+            self.looked_for = kwargs
+            return [frappe._dict(name="PO-1", state="Pending")] if stranded else []
+
+        self.patch(frappe, "has_permission", lambda *a, **k: True)
+        self.patch(frappe, "db", mock.MagicMock(**{"get_value.return_value": None}))
+        self.patch(approval_requests, "stranded_documents", stranded_documents)
+        self.patch(approvals, "_hidden_doctypes", lambda: list(hidden))
+        return engine_workflow.get_pending_workflow_action(DOCTYPE, "PO-1")
+
+    def test_a_document_waiting_with_no_approval_row_says_so(self):
+        answer = self.banner(stranded=True)
+        self.assertEqual((answer["stranded"], answer["workflow_state"]), (1, "Pending"))
+        self.assertEqual(self.looked_for, {"doctype": DOCTYPE, "names": ["PO-1"]})
+
+    def test_a_document_that_is_not_waiting_has_no_banner(self):
+        self.assertIsNone(self.banner(stranded=False))
+
+    def test_a_type_kept_off_the_approvals_page_is_not_flagged(self):
+        self.assertIsNone(self.banner(stranded=True, hidden=[DOCTYPE]))
+
+
+class TestStrandedForOneDocument(Patching):
+    def search(self, **kwargs):
+        searched = []
+
+        def get_all(doctype, filters=None, fields=None, pluck=None, **extra):
+            if doctype == "PM Workflow":
+                return [frappe._dict(name=n, document_type=d, workflow_state_field="workflow_state")
+                        for n, d in (("WF", DOCTYPE), ("SI", "Sales Invoice"))]
+            if doctype == "PM Workflow Document State":
+                return [frappe._dict(state="Draft", doc_status="0"),
+                        frappe._dict(state="Pending", doc_status="0")]
+            if doctype == "PM Workflow Transition":
+                return [frappe._dict(state="Pending", action="Approve", is_return_for_correction=0)]
+            if doctype == "PM Workflow Action":
+                return []
+            searched.append((doctype, filters.get("name")))
+            return []
+
+        self.patch(frappe, "get_all", get_all)
+        self.patch(approval_requests, "sent_back_states", lambda: {})
+        approval_requests.stranded_documents(**kwargs)
+        return searched
+
+    def test_only_that_document_of_that_type_is_looked_up(self):
+        self.assertEqual(self.search(doctype=DOCTYPE, names=["PO-1"]),
+                         [(DOCTYPE, ["in", ["PO-1"]])])
+
+
+# ─── Reassigning needs sight of the document ─────────────────────────────────
+
+class TestReassignNeedsSight(Patching):
+    def test_somebody_who_cannot_open_it_is_refused_before_anything_is_read(self):
+        db = mock.MagicMock()
+        db.exists.return_value = True
+        self.patch(frappe, "db", db)
+        self.patch(frappe, "get_roles", lambda *a: ["HR Manager"])
+        self.patch(frappe, "has_permission", lambda *a, **k: False)
+        with self.assertRaises(frappe.PermissionError):
+            engine_workflow.reassign_workflow_approver(DOCTYPE, "PO-1", OTHER)
+        db.get_value.assert_not_called()
