@@ -147,6 +147,7 @@ def queue_actions_closed(doctype: str, docname: str, closed: list, actor: str):
 
 def publish_actions_closed(doctype, docname, action_names, assigned, actor, states=None):
     """Background: the realtime event, only to people who may open the document."""
+    from permission_manager.permission_manager.api.approver_away import substitutes_for
     from permission_manager.permission_manager.api.notification_scope import (
         role_recipients,
         users_who_may_open,
@@ -162,6 +163,7 @@ def publish_actions_closed(doctype, docname, action_names, assigned, actor, stat
                             fields=["approver_type", "approver"]):
         if p.approver_type == "Role":
             users |= role_recipients(p.approver, doc, exclude=_NOT_A_PERSON + (actor,))
+            users |= substitutes_for(p.approver, doc)
         elif p.approver:
             users.add(p.approver)
     users = users_who_may_open(doc, [u for u in users if u and u not in _NOT_A_PERSON and u != actor])

@@ -1964,15 +1964,18 @@ export class ApprovalInbox {
                     return;
                 }
 
+                // "mine" unless the server answered with the whole site (System Managers)
+                const mine = d.scope !== "all";
+
                 const summary_html = `
                     <div class="ps-ai-analytics-summary">
                         <div class="ps-ai-stat-tile ps-ai-tile-open">
                             <div class="ps-ai-tile-num">${summary.total_open}</div>
-                            <div class="ps-ai-tile-label">${__("Currently Open")}</div>
+                            <div class="ps-ai-tile-label">${mine ? __("Waiting on me") : __("Currently Open")}</div>
                         </div>
                         <div class="ps-ai-stat-tile ps-ai-tile-done">
                             <div class="ps-ai-tile-num">${summary.completed_last_30d}</div>
-                            <div class="ps-ai-tile-label">${__("Completed (30 days)")}</div>
+                            <div class="ps-ai-tile-label">${mine ? __("Completed by me (30 days)") : __("Completed (30 days)")}</div>
                         </div>
                         <div class="ps-ai-stat-tile ps-ai-tile-overdue">
                             <div class="ps-ai-tile-num">${summary.overdue}</div>
@@ -1983,7 +1986,7 @@ export class ApprovalInbox {
 
                 const volume_html = volume_by_doctype.length ? `
                     <div class="ps-ai-analytics-section">
-                        <h5>${__("Volume & Avg Cycle Time (last 90 days)")}</h5>
+                        <h5>${mine ? __("My Volume & Avg Response Time (last 90 days)") : __("Volume & Avg Cycle Time (last 90 days)")}</h5>
                         <table class="ps-matrix-table ps-ai-table">
                             <thead><tr>
                                 <th>${__("DocType")}</th>
@@ -2011,7 +2014,7 @@ export class ApprovalInbox {
 
                 const pending_html = longest_pending.length ? `
                     <div class="ps-ai-analytics-section">
-                        <h5>${__("Longest Pending Approvals")}</h5>
+                        <h5>${mine ? __("Longest Waiting on Me") : __("Longest Pending Approvals")}</h5>
                         <table class="ps-matrix-table ps-ai-table">
                             <thead><tr>
                                 <th>${__("Transaction")}</th>

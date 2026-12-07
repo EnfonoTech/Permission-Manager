@@ -15,13 +15,19 @@ the substitute may act on the role-routed approvals the absent approver could ha
   never for more than them -- and the substitute must be able to open the document as well;
 * the transition's condition and the self-approval rule apply to the substitute as to anyone.
 
+Whoever may act is also told: the bell, the action email and the closed-row event reach the
+substitute (role_cover), and reminders go to them instead of the person who is away.
+
 Authority is checked in the engine (workflow.get_allowed_transitions_for_user); the inbox only
 mirrors it so the right rows and buttons appear.
 """
 
 import frappe
 from frappe import _
+from frappe.model.document import Document
 from frappe.utils import add_days, cint, date_diff, getdate, nowdate
+
+from permission_manager.permission_manager.api.notification_scope import users_who_may_open
 
 #: Roles that do not make two people the same approval desk, and so are never delegated here.
 NOT_DELEGATED = {"All", "Guest", "Desk User", "Administrator", "System Manager"}
@@ -124,6 +130,11 @@ def covering_for_doc(user: str, role: str, doc) -> str | None:
     """
     if doc is None:
         return None
+    return next(_covered_by(user, role, doc), None)
+
+
+def _covered_by(user: str, role: str, doc):
+    """Every absent approver `user` stands in for on this document through `role`."""
     doctype = doc.get("doctype")
     raised_by = raisers_of(doc)
     for original in delegated_roles(user, doctype).get(role, []):
@@ -133,10 +144,76 @@ def covering_for_doc(user: str, role: str, doc) -> str | None:
             continue
         try:
             if frappe.has_permission(doctype, "read", doc=doc, user=original):
-                return original
+                yield original
         except Exception:
             continue
-    return None
+
+
+# ─── Telling the substitute ───────────────────────────────────────────────────
+
+def _running_delegations(doctype: str) -> list:
+    """Today's delegations that cover this doctype."""
+    if not frappe.db.table_exists("PM Approver Delegation"):
+        return []
+    today = nowdate()
+    rows = frappe.get_all(
+        "PM Approver Delegation",
+        filters={"is_active": 1, "from_date": ["<=", today], "to_date": [">=", today]},
+        fields=["substitute_approver", "scope", "module", "document_type_name"],
+    )
+    return [d for d in rows if _covers(d, doctype)]
+
+
+def role_cover(role: str, doc) -> dict:
+    """absent approver -> [substitutes standing in for them on `doc` through `role`].
+
+    The mirror of covering_for_doc, for telling people rather than letting them act, and held to
+    the same rules, so only somebody who could act is told. `doc` is a Document, or anything with
+    doctype and name; it is loaded only when somebody is actually away.
+
+    Never raises: this is asked while a document is being saved.
+    """
+    try:
+        if not role or role in NOT_DELEGATED:
+            return {}
+        doctype = doc.get("doctype")
+        substitutes = sorted(
+            {d.substitute_approver for d in _running_delegations(doctype) if d.substitute_approver}
+        )
+        if not substitutes:
+            return {}
+        if not isinstance(doc, Document):
+            doc = frappe.get_doc(doctype, doc.get("name"))
+        enabled = frappe.get_all(
+            "User", filters={"name": ["in", substitutes], "enabled": 1}, pluck="name"
+        )
+        out: dict = {}
+        for substitute in sorted(users_who_may_open(doc, enabled)):
+            for original in _covered_by(substitute, role, doc):
+                out.setdefault(original, []).append(substitute)
+        return out
+    except Exception:
+        frappe.log_error(title="PM: could not work out who covers an absent approver")
+        return {}
+
+
+def substitutes_for(role: str, doc) -> set:
+    """Everyone standing in for a holder of `role` on `doc`."""
+    return {s for substitutes in role_cover(role, doc).values() for s in substitutes}
+
+
+def hand_to_substitutes(holders, role: str, doc, exclude=()) -> list:
+    """`holders` of `role` as a reminder should reach them: an absent one replaced by whoever
+    stands in. One whose only substitute is in `exclude` (the person sending it) stays."""
+    cover = {
+        original: [s for s in substitutes if s not in exclude]
+        for original, substitutes in role_cover(role, doc).items()
+    }
+    away = {original for original, substitutes in cover.items() if substitutes}
+    out = [u for u in holders if u not in away]
+    for substitutes in cover.values():
+        out += [s for s in substitutes if s not in out]
+    return out
 
 
 # ─── Self-service endpoints ───────────────────────────────────────────────────

@@ -101,6 +101,28 @@ def self_approval_blocked(transition, user: str, doc_owner: str) -> bool:
     return not _truthy(transition.get("allow_self_approval")) and user == doc_owner
 
 
+def pick_transitions(transitions, holds) -> list:
+    """One transition per action name: the one the engine would apply.
+
+    The engine keeps the transitions this user may use, drops those whose condition the document
+    fails, and applies the first that is left under the action's name. Taking the first listed
+    instead described the wrong branch wherever one action goes two ways ("Approve" to the CFO
+    above a limit, straight to Approved below it).
+
+    `holds(transition)` answers a condition. None means conditions are not applied, which is how
+    the engine treats Administrator.
+    """
+    picked: dict = {}
+    for t in transitions or []:
+        action = t.get("action")
+        if not action or action in picked:
+            continue
+        if holds is not None and t.get("condition") and not holds(t):
+            continue
+        picked[action] = t
+    return list(picked.values())
+
+
 def pick_bulk_actions(actions, meta) -> dict:
     """The action a bulk approve and a bulk reject would press on this row, or "" for none.
 

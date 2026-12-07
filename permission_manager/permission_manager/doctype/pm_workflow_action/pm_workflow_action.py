@@ -518,6 +518,8 @@ def _resolve_warehouse_approver(role: str, warehouse: str):
 
 
 def get_users_next_action_data(transitions, doc):
+    from ...api.approver_away import substitutes_for
+
     user_data_map = {}
 
     @frappe.request_cache
@@ -526,11 +528,13 @@ def get_users_next_action_data(transitions, doc):
         return has_permission(doctype=doc, user=user)
 
     for transition in transitions:
-        users = (
-            get_users_with_role(transition.allowed)
-            if transition.approver_type == "Role"
-            else [transition.allowed]
-        )
+        if transition.approver_type == "Role":
+            users = list(get_users_with_role(transition.allowed))
+            if not transition.get("use_approver_matrix"):
+                # whoever covers an absent holder gets the same email
+                users += sorted(substitutes_for(transition.allowed, doc) - set(users))
+        else:
+            users = [transition.allowed]
         filtered = [
             u for u in users
             if has_approval_access(u, doc, transition) and user_has_permission(u)
@@ -606,7 +610,9 @@ def _push_inbox_notifications(assignments, doc):
     so notifying every holder told one company's approvers about another company's documents.
     User-based: notify directly -- a named approver is a deliberate choice, the same as in the
     inbox.
+    Whoever covers an absent holder of a role is told as well.
     """
+    from ...api.approver_away import substitutes_for
     from ...api.notification_scope import role_recipients
 
     doctype = doc.get("doctype")
@@ -625,6 +631,7 @@ def _push_inbox_notifications(assignments, doc):
             notified |= role_recipients(
                 approver, doc, exclude=("Administrator", "Guest", from_user)
             )
+            notified |= substitutes_for(approver, doc)
 
     for user in notified:
         if user in ("Administrator", "Guest", from_user):

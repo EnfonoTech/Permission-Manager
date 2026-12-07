@@ -20,6 +20,7 @@ from permission_manager.permission_manager.api.inbox_rules import (
     categorize,
     is_negative_action,
     pick_bulk_actions,
+    pick_transitions,
     requires_comment,
     self_approval_blocked,
 )
@@ -166,6 +167,28 @@ def _transition_eligible(t, act, user: str, roles: set) -> bool:
         return bool(t.get("allowed")) and t.get("allowed") in roles
     # the engine honours only Role and User rows
     return False
+
+
+def _condition_check(doctype: str, docname: str):
+    """holds(transition) for one document, answered as the engine answers it for the current user.
+
+    The document is loaded once, and only when a condition actually has to be read. If it cannot
+    be answered the button stays: the engine still decides on the click, and says what is wrong.
+    """
+    loaded: list = []
+
+    def holds(transition) -> bool:
+        from permission_manager.permission_manager.workflow import is_transition_condition_satisfied
+
+        try:
+            if not loaded:
+                loaded.append(frappe.get_doc(doctype, docname))
+            return bool(is_transition_condition_satisfied(transition, loaded[0]))
+        except Exception:
+            frappe.clear_last_message()
+            return True
+
+    return holds
 
 
 def _safe_slug(doctype: str) -> str:
@@ -739,7 +762,8 @@ def _pm_pending_approvals() -> dict:
             filters={"parent": ["in", [wf.name for wf in workflows]]},
             fields=["parent", "idx", "state", "action", "next_state", "allowed", "approver_type",
                     "use_approver_matrix", "matrix_fallback_role", "allow_self_approval",
-                    "require_attachment", "require_comment", "is_return_for_correction"],
+                    "require_attachment", "require_comment", "is_return_for_correction",
+                    "condition"],
             order_by="idx asc",
         )
         if workflows
@@ -810,10 +834,10 @@ def _pm_pending_approvals() -> dict:
         waiting_days = int((today_dt - act.creation).total_seconds() / 86400) if act.creation else doc_days
 
         # Available transitions: the ones the engine would let THIS user perform from the state,
-        # so a role that may only approve is not offered somebody else's escalation. Conditions
-        # are left to the engine (they need the document), and if nothing matches -- a workflow
-        # edited since the action was created -- every action of the state is shown and the
-        # engine decides, as before.
+        # so a role that may only approve is not offered somebody else's escalation. If no role
+        # matches -- a workflow edited since the action was created -- every action of the state
+        # is considered and the engine decides, as before. Conditions are then applied as the
+        # engine applies them, so each button describes the branch the document would take.
         wf_name     = _workflow_of(act)
         state_trans = by_wf_state.get((wf_name, state), []) if wf_name else []
         if is_admin or act.get("is_adhoc") or cint(act.get("is_reassigned")):
@@ -826,9 +850,8 @@ def _pm_pending_approvals() -> dict:
 
         avail_all: list = []
         action_meta: dict = {}
-        for t in eligible:
-            if not t.action or t.action in action_meta:
-                continue
+        holds = None if is_admin else _condition_check(doctype, docname)
+        for t in pick_transitions(eligible, holds):
             avail_all.append(t.action)
             needs_file = bool(cint(t.require_attachment))
             action_meta[t.action] = {
@@ -951,7 +974,11 @@ def quick_apply_workflow_action(
         if message is not None:
             return {"success": True, "docname": docname, "action": action, "message": message}
 
-    from permission_manager.permission_manager.workflow import apply_workflow, get_workflow
+    from permission_manager.permission_manager.workflow import (
+        apply_workflow,
+        get_transitions,
+        get_workflow,
+    )
 
     doc = frappe.get_doc(doctype, docname)
     # before anything about the document is said back to the caller
@@ -976,12 +1003,20 @@ def quick_apply_workflow_action(
         )
 
     if cint(enforce_reason) and not comment:
-        transition = frappe.db.get_value(
-            "PM Workflow Transition",
-            {"parent": workflow.name, "state": current, "action": action},
-            ["require_comment", "is_return_for_correction"],
-            as_dict=True,
+        # the transition the engine will take: where one action branches on a condition, the
+        # first row listed may not be it
+        transition = next(
+            (t for t in get_transitions(doc, workflow.name) if t.action == action), None
         )
+        if not transition:
+            # the engine offers nothing (an input-only reviewer, say): the configured row still
+            # says whether this action asks for a reason
+            transition = frappe.db.get_value(
+                "PM Workflow Transition",
+                {"parent": workflow.name, "state": current, "action": action},
+                ["require_comment", "is_return_for_correction"],
+                as_dict=True,
+            )
         if requires_comment(action, transition):
             frappe.throw(_("Give a reason for {0}: it is sent to the person who raised {1}.").format(
                 frappe.bold(_(action)), docname), title=_("Reason required"))
@@ -1322,6 +1357,11 @@ def _shape_history(rows, all_users=False):
 
 # ─── Approval analytics ───────────────────────────────────────────────────────
 
+#: The page's "overdue" tile, and how many of the oldest rows it lists.
+_OVERDUE_DAYS = 30
+_LONGEST_PENDING = 10
+
+
 @frappe.whitelist()
 def get_approval_analytics() -> dict:
     """
@@ -1330,94 +1370,121 @@ def get_approval_analytics() -> dict:
     - Volume by DocType (last 90 days)
     - Longest pending items
     - Approver activity (top 10 by completions in last 30 days)
+
+    The whole site is for a System Manager only, the same line History draws. Everybody else gets
+    their own work: the reads below skip permissions, so answering everyone with the site's rows
+    showed every user other companies' document numbers and a ranking of their colleagues.
+    `scope` says which of the two came back ("all" or "mine").
     """
     if not frappe.db.table_exists("PM Workflow Action"):
         return {}
 
+    user = frappe.session.user
+    everyone = "System Manager" in frappe.get_roles(user)
     today = now_datetime()
-    days_90 = frappe.utils.add_to_date(today, days=-90)
-    days_30 = frappe.utils.add_to_date(today, days=-30)
+    mine = {} if everyone else {"completed_by": user}
 
     # ── Volume and avg cycle time by DocType (completed actions, last 90 days) ─
     completed = frappe.get_all(
         "PM Workflow Action",
-        filters={"status": "Completed", "creation": [">=", days_90]},
+        filters=dict(mine, status="Completed",
+                     creation=[">=", frappe.utils.add_to_date(today, days=-90)]),
         fields=["reference_doctype", "creation", "modified"],
     )
 
     dt_stats: dict = {}
     for row in completed:
-        dt = row.reference_doctype
-        if dt not in dt_stats:
-            dt_stats[dt] = {"count": 0, "total_days": 0}
-        dt_stats[dt]["count"] += 1
-        delta = (row.modified - row.creation).total_seconds() / 86400
-        dt_stats[dt]["total_days"] += delta
+        stats = dt_stats.setdefault(row.reference_doctype, {"count": 0, "total_days": 0})
+        stats["count"] += 1
+        stats["total_days"] += (row.modified - row.creation).total_seconds() / 86400
 
     volume = [
-        {
-            "doctype": dt,
-            "count": v["count"],
-            "avg_days": round(v["total_days"] / v["count"], 1),
-        }
+        {"doctype": dt, "count": v["count"], "avg_days": round(v["total_days"] / v["count"], 1)}
         for dt, v in dt_stats.items()
     ]
     volume.sort(key=lambda x: -x["count"])
 
-    # ── Longest pending (open actions, sorted by age) ─────────────────────────
-    open_actions = frappe.get_all(
-        "PM Workflow Action",
-        filters={"status": "Open"},
-        fields=["reference_doctype", "reference_name", "workflow_state", "creation", "assigned_to"],
-        order_by="creation asc",
-        limit=10,
-    )
-    longest_pending = []
-    pending_returns = _returns_among((a.reference_doctype, a.reference_name) for a in open_actions)
-    for a in open_actions:
-        days = int((today - a.creation).total_seconds() / 86400)
-        longest_pending.append({
-            "doctype":  a.reference_doctype,
-            "transaction": transaction_label(
-                a.reference_doctype, (a.reference_doctype, a.reference_name) in pending_returns
-            ),
-            "docname":  a.reference_name,
-            "state":    a.workflow_state,
-            "days":     days,
-            "doc_url":  f"/app/{_safe_slug(a.reference_doctype)}/{a.reference_name}",
-        })
-
-    # ── Top approvers (completions in last 30 days) ───────────────────────────
     recent_completed = frappe.get_all(
         "PM Workflow Action",
-        filters={"status": "Completed", "modified": [">=", days_30]},
+        filters=dict(mine, status="Completed",
+                     modified=[">=", frappe.utils.add_to_date(today, days=-30)]),
         fields=["completed_by"],
     )
-    approver_counts: dict = {}
-    for row in recent_completed:
-        if row.completed_by:
-            approver_counts[row.completed_by] = approver_counts.get(row.completed_by, 0) + 1
 
-    top_approvers = []
-    for user, count in sorted(approver_counts.items(), key=lambda x: -x[1])[:10]:
-        full_name = frappe.db.get_value("User", user, "full_name") or user.split("@")[0]
-        top_approvers.append({"user": user, "name": full_name, "count": count})
-
-    # ── Summary counts ────────────────────────────────────────────────────────
-    total_open = frappe.db.count("PM Workflow Action", {"status": "Open"})
-    total_completed_30 = len(recent_completed)
-    overdue = sum(1 for a in open_actions if (today - a.creation).days > 30)
+    if everyone:
+        pending, total_open, overdue = _site_pending(today)
+        top_approvers = _top_approvers(recent_completed)
+    else:
+        pending, total_open, overdue = _my_desk()
+        top_approvers = []
 
     return {
+        "scope": "all" if everyone else "mine",
         "summary": {
             "total_open":          total_open,
-            "completed_last_30d":  total_completed_30,
+            "completed_last_30d":  len(recent_completed),
             "overdue":             overdue,
         },
         "volume_by_doctype": volume[:15],
-        "longest_pending":   longest_pending,
+        "longest_pending":   pending,
         "top_approvers":     top_approvers,
     }
+
+
+def _site_pending(today):
+    """(oldest rows, how many are open, how many are overdue) across the site."""
+    open_actions = frappe.get_all(
+        "PM Workflow Action",
+        filters={"status": "Open"},
+        fields=["reference_doctype", "reference_name", "workflow_state", "creation"],
+        order_by="creation asc",
+    )
+    # counted over every open row; counting the listed ten could never report more than ten
+    overdue = sum(1 for a in open_actions if (today - a.creation).days > _OVERDUE_DAYS)
+
+    oldest = open_actions[:_LONGEST_PENDING]
+    returns = _returns_among((a.reference_doctype, a.reference_name) for a in oldest)
+    rows = [
+        {
+            "doctype":  a.reference_doctype,
+            "transaction": transaction_label(
+                a.reference_doctype, (a.reference_doctype, a.reference_name) in returns
+            ),
+            "docname":  a.reference_name,
+            "state":    a.workflow_state,
+            "days":     int((today - a.creation).total_seconds() / 86400),
+            "doc_url":  f"/app/{_safe_slug(a.reference_doctype)}/{a.reference_name}",
+        }
+        for a in oldest
+    ]
+    return rows, len(open_actions), overdue
+
+
+def _my_desk():
+    """The same three figures for what is waiting on the current user, from the very list the
+    Pending tab draws, so the two tabs cannot disagree. Rows forwarded to somebody else are not
+    waiting on this user."""
+    items = [
+        i for group in get_my_pending_approvals()["groups"] for i in group["items"]
+        if not i.get("is_waiting")
+    ]
+    items.sort(key=lambda i: -i["days"])
+    keys = ("doctype", "transaction", "docname", "state", "days", "doc_url")
+    rows = [{k: i.get(k) for k in keys} for i in items[:_LONGEST_PENDING]]
+    return rows, len(items), sum(1 for i in items if i["days"] > _OVERDUE_DAYS)
+
+
+def _top_approvers(recent_completed) -> list:
+    counts: dict = {}
+    for row in recent_completed:
+        if row.completed_by:
+            counts[row.completed_by] = counts.get(row.completed_by, 0) + 1
+
+    out = []
+    for user, count in sorted(counts.items(), key=lambda x: -x[1])[:10]:
+        full_name = frappe.db.get_value("User", user, "full_name") or user.split("@")[0]
+        out.append({"user": user, "name": full_name, "count": count})
+    return out
 
 
 # ─── Permission audit log ─────────────────────────────────────────────────────
@@ -1545,9 +1612,13 @@ def _send_sla_email(action, perm_map: dict, wf, age_days: int, escalated: bool, 
         if email:
             recipients.append(email)
     else:
+        from permission_manager.permission_manager.api.approver_away import hand_to_substitutes
+
         for p in perm_map.get(action.name, []):
             if p.approver_type == "Role":
-                for u in frappe.utils.user.get_users_with_role(p.approver)[:10]:
+                holders = frappe.utils.user.get_users_with_role(p.approver)[:10]
+                ref = frappe._dict(doctype=doctype, name=docname)
+                for u in hand_to_substitutes(holders, p.approver, ref):
                     email = frappe.db.get_value("User", u, "email")
                     if email:
                         recipients.append(email)

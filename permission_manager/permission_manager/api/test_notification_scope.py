@@ -16,6 +16,7 @@ from unittest import SkipTest, TestCase, mock
 import frappe
 from frappe.model.document import Document
 
+from permission_manager.permission_manager.api import approver_away
 from permission_manager.permission_manager.api import notification_scope as scope
 
 DOC = frappe._dict(doctype="Customer", name="OM-CUSTOMER")
@@ -151,7 +152,7 @@ class TestBellUsesTheScope(TestCase):
         logs = mock.MagicMock()
         logs.side_effect = lambda spec: created.append(spec["for_user"]) or mock.MagicMock()
 
-        with mock.patch.object(frappe, "session", frappe._dict(user="niyas@x.com")), \
+        with mock.patch.object(frappe, "session", frappe._dict(user="niyas@x.com")),              mock.patch.object(approver_away, "role_cover", return_value={}), \
              mock.patch.object(scope, "role_recipients", side_effect=lambda role, doc, exclude=(): set(recipients)) as role, \
              mock.patch("frappe.db.exists", return_value=True), \
              mock.patch.object(frappe, "get_doc", logs), \

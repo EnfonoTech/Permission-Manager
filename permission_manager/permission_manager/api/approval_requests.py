@@ -547,12 +547,15 @@ def remind_approver(doctype: str, docname: str) -> dict:
     if not open_actions:
         frappe.throw(_("{0} is not waiting on an approver.").format(docname))
 
+    from permission_manager.permission_manager.api.approver_away import hand_to_substitutes
+
     recipients = []
     for a in open_actions:
         picture = approver_picture(a, doc)
         recipients += picture["people"]
         for r in picture["roles"]:
-            recipients += r["users"]
+            # somebody away is not the one to chase: their substitute is
+            recipients += hand_to_substitutes(r["users"], r["role"], doc, exclude=(user,))
     recipients = [u for u in dict.fromkeys(recipients) if u != user]
     if not recipients:
         frappe.throw(_("Nobody is able to approve {0} at the moment. Contact your System Manager.")
