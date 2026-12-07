@@ -2367,6 +2367,10 @@
     vertical-align: middle;
 }
 
+.pm-approver-info {
+	padding: 6px 15px;
+}
+
 // ─── Form banner: an approval nobody is able to act on ──────────────────────
 .pm-approver-info.pm-approver-stuck {
 	background: #fee2e2;
