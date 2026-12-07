@@ -383,6 +383,8 @@ class TestSubstituteIsTold(Patching):
         self.patch(frappe, "db", mock.MagicMock(**{"get_value.side_effect": lambda d, u, f: u}))
         self.patch(frappe, "sendmail", lambda **kw: sent.update(kw))
         self.patch(frappe.utils, "get_url", lambda *a: "")
+        # both holders may open the document: only the absence is under test here
+        self.patch(notification_scope, "users_who_may_open", lambda doc, users: set(users))
         action = frappe._dict(name="ACT-1", reference_doctype=DOCTYPE, reference_name="PO-1",
                               workflow_state="Pending", assigned_to=None)
         permitted = {"ACT-1": [frappe._dict(approver_type="Role", approver="Approver")]}

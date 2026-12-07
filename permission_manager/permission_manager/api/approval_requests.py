@@ -34,6 +34,7 @@ from permission_manager.permission_manager.api.approvals import (
     transaction_filter_value,
     transaction_label,
 )
+from permission_manager.permission_manager.api.inbox_rules import is_decision_action
 
 #: How many holders of one role are asked "may you open this?" before the count is reported as
 #: "N+": enough to say who to chase, bounded so a big role cannot slow the page.
@@ -217,7 +218,26 @@ def inbox_context() -> dict:
         "colleagues_enabled": colleague_approvals_enabled(),
         "away": away,
         "is_system_manager": "System Manager" in frappe.get_roles(user),
+        # stock transfers are decided on the Warehouse Dashboard: the page says so
+        "stock_entry_approver": _approves_stock_entries(user),
     }
+
+
+def _approves_stock_entries(user: str) -> bool:
+    try:
+        workflows = frappe.get_all("PM Workflow", filters={"document_type": "Stock Entry", "is_active": 1},
+                                   pluck="name")
+        if not workflows:
+            return False
+        roles = set(frappe.get_roles(user))
+        return any(
+            is_decision_action(t.action) and t.allowed in roles
+            for t in frappe.get_all("PM Workflow Transition", filters={"parent": ["in", workflows]},
+                                    fields=["action", "allowed"])
+        )
+    except Exception:
+        frappe.clear_last_message()
+        return False
 
 
 # ─── My Requests ──────────────────────────────────────────────────────────────
@@ -285,14 +305,76 @@ def _recent_reminders(pairs) -> set:
 @frappe.whitelist()
 def get_my_requests(scope: str = "mine", light: int = 0) -> list:
     """Documents raised by me (scope="mine") or by the people who report to me (scope="team")
-    that are still waiting on an approver. `light=1` returns only which documents, for a count."""
+    that are still waiting on an approver. `light=1` returns only which documents, for a count.
+
+    Includes stock transfers (decided on the Warehouse Dashboard, but raised by people who had no
+    list of them) and documents waiting with no action row at all."""
     user = frappe.session.user
     team = scope == "team"
     users = team_users_of(user) if team else {user}
     if not users:
         return []
 
-    hidden = list(set(_hidden_doctypes()) | {"Stock Entry"})
+    rows = _waiting_requests(users, team, light)
+    listed = {(r["doctype"], r["docname"]) for r in rows}
+    rows += [r for r in _stranded_requests(users, team, light) if (r["doctype"], r["docname"]) not in listed]
+    if not cint(light):
+        rows.sort(key=lambda r: (-r["waiting_days"], r["docname"]))
+    return rows
+
+
+def _stranded_requests(users: set, team: bool, light: int) -> list:
+    """The My Requests rows for documents these users raised that no approver has been given."""
+    hidden = set(_hidden_doctypes())
+    found = [d for d in stranded_documents(owners=users) if d.doctype not in hidden]
+    if not found:
+        return []
+    pairs = [(d.doctype, d.name) for d in found]
+    openable = _documents_user_can_open(pairs)
+    if team:
+        found = [d for d in found if (d.doctype, d.name) in openable]
+    if cint(light):
+        return [{"doctype": d.doctype, "docname": d.name} for d in found]
+
+    facts = _doc_facts(openable)
+    returns = _returns_among(pairs)
+    names = _full_names({d.owner for d in found})
+    now = now_datetime()
+    rows = []
+    for d in found:
+        key = (d.doctype, d.name)
+        fact = facts.get(key) or frappe._dict()
+        is_return = key in returns
+        age = int((now - d.creation).total_seconds() / 86400) if d.creation else 0
+        rows.append({
+            "doctype": d.doctype,
+            "transaction": transaction_label(d.doctype, is_return),
+            "transaction_filter": transaction_filter_value(d.doctype, is_return),
+            "docname": d.name,
+            "doc_url": "/app/%s/%s" % (_safe_slug(d.doctype), d.name),
+            "state": d.state,
+            "waiting_days": age,
+            "waiting_since": frappe.utils.format_datetime(d.creation, "dd/MM/yy HH:mm"),
+            "doc_days": age,
+            "creation_iso": str(d.creation or "")[:10],
+            "party": fact.get("party") or "",
+            "amount_display": _format_amount(fact.get("amount"), fact.get("currency")),
+            "company": fact.get("company") or "",
+            "priority": "Medium",
+            "is_forwarded": False,
+            "no_eligible_approver": True,
+            "can_withdraw": False,
+            "can_remind": False,
+            "reminded_recently": False,
+            "with_text": "",
+            "submitted_by": names.get(d.owner) or d.owner,
+        })
+    return rows
+
+
+def _waiting_requests(users: set, team: bool, light: int) -> list:
+    """The My Requests rows for documents holding an open action."""
+    hidden = list(set(_hidden_doctypes())) or [""]
     actions = frappe.get_all(
         "PM Workflow Action",
         filters={"status": ["in", ["Open", "Forwarded"]], "reference_doctype": ["not in", hidden]},
@@ -329,12 +411,16 @@ def get_my_requests(scope: str = "mine", light: int = 0) -> list:
     if not mine:
         return []
 
+    openable = _documents_user_can_open(list(mine))
     if team:
         # a manager sees only what they may open themselves
-        openable = _documents_user_can_open(list(mine))
         mine = {k: v for k, v in mine.items() if k in openable}
         if not mine:
             return []
+    else:
+        # their own request stays listed, but says nothing about a document they may no longer open
+        facts = {k: (v if k in openable else frappe._dict(creation=v.creation, docstatus=v.docstatus))
+                 for k, v in facts.items()}
 
     # still at the start (a draft not yet sent): with its author, not waiting on an approver
     mine = {k: v for k, v in mine.items()
@@ -420,8 +506,116 @@ def get_my_requests(scope: str = "mine", light: int = 0) -> list:
         row["submitted_by"] = names.get(row["submitter"]) or row["submitter"]
         del row["submitter"]
 
-    rows.sort(key=lambda r: (-r["waiting_days"], r["docname"]))
     return rows
+
+
+# ─── Waiting with nobody to act ───────────────────────────────────────────────
+# Action rows are written when a document is saved, from the workflow as it was at that moment.
+# A transition added afterwards (or a template no transition covers) leaves the document at an
+# approval step with no row at all: on nobody's page, and nothing ever said so.
+
+def stranded_documents(workflow: str = None, owners=None, limit: int = 500) -> list:
+    """Documents sitting at a step somebody decides at, with no open PM Workflow Action.
+
+    Each row: name, owner, creation, state, doctype, workflow. `owners` narrows to documents those
+    users raised.
+    """
+    workflows = frappe.get_all("PM Workflow", filters={"is_active": 1},
+                               fields=["name", "document_type", "workflow_state_field"])
+    per_doctype: dict = {}
+    for wf in workflows:
+        per_doctype[wf.document_type] = per_doctype.get(wf.document_type, 0) + 1
+    sent_back = sent_back_states()
+
+    out = []
+    for wf in workflows:
+        if workflow and wf.name != workflow:
+            continue
+        field = wf.workflow_state_field or "workflow_state"
+        states = frappe.get_all("PM Workflow Document State", filters={"parent": wf.name},
+                                fields=["state", "doc_status"], order_by="idx asc")
+        if not states:
+            continue
+        start = {states[0].state} | sent_back.get(wf.document_type, set())
+        deciding = {
+            t.state
+            for t in frappe.get_all("PM Workflow Transition", filters={"parent": wf.name},
+                                    fields=["state", "action", "is_return_for_correction"])
+            if is_decision_action(t.action) or cint(t.is_return_for_correction)
+        } - start
+        by_status: dict = {}
+        for row in states:
+            if row.state in deciding:
+                by_status.setdefault(cint(row.doc_status), []).append(row.state)
+
+        for status, names in by_status.items():
+            filters = {field: ["in", names], "docstatus": status}
+            if owners is not None:
+                filters["owner"] = ["in", list(owners)]
+            try:
+                docs = frappe.get_all(
+                    wf.document_type, filters=filters,
+                    fields=["name", "owner", "creation", "%s as state" % field],
+                    order_by="creation desc", limit=limit)
+            except Exception:
+                frappe.clear_last_message()
+                continue
+            if not docs:
+                continue
+            held = set(frappe.get_all(
+                "PM Workflow Action",
+                filters={"reference_doctype": wf.document_type,
+                         "reference_name": ["in", [d.name for d in docs]],
+                         "status": ["in", ["Open", "Forwarded"]]},
+                pluck="reference_name"))
+            for doc in docs:
+                if doc.name in held:
+                    continue
+                if per_doctype[wf.document_type] > 1 and not _runs_under(wf, doc.name):
+                    continue
+                doc.doctype, doc.workflow = wf.document_type, wf.name
+                out.append(doc)
+    return out
+
+
+def _runs_under(wf, docname: str) -> bool:
+    from permission_manager.permission_manager.workflow import get_workflow_name
+
+    try:
+        return get_workflow_name(wf.document_type, docname) == wf.name
+    except Exception:
+        frappe.clear_last_message()
+        return False
+
+
+def heal_stranded_approvals(workflow: str = None) -> dict:
+    """Open the missing action for every stranded document somebody could act on.
+
+    Runs after a PM Workflow is saved, and can be run by hand:
+    bench --site <site> execute permission_manager.permission_manager.api.approval_requests.heal_stranded_approvals
+    Only action rows are written; no document is changed. Documents no transition covers are
+    returned under "no_transition": they need the workflow corrected.
+    """
+    from permission_manager.permission_manager.doctype.pm_workflow_action import (
+        pm_workflow_action as engine,
+    )
+
+    restored, nobody = [], []
+    for found in stranded_documents(workflow=workflow):
+        try:
+            doc = frappe.get_doc(found.doctype, found.name)
+            transitions = engine.get_next_possible_transitions(found.workflow, found.state, doc)
+            assignments = (engine._resolve_transition_assignments(transitions, doc, found.workflow)
+                           if transitions else [])
+            if not assignments:
+                nobody.append((found.doctype, found.name))
+                continue
+            engine.create_workflow_actions_for_assignments(assignments, doc)
+            restored.append((found.doctype, found.name))
+        except Exception:
+            frappe.log_error(title="PM Workflow: could not restore an approval",
+                             reference_doctype=found.doctype, reference_name=found.name)
+    return {"restored": restored, "no_transition": nobody}
 
 
 # ─── Withdraw ─────────────────────────────────────────────────────────────────
@@ -616,6 +810,10 @@ def flag_stuck_approvals():
             permitted.setdefault(p.parent, []).append(p)
     pictures = pictures_for(actions, permitted)
     stuck = [a for a in actions if not pictures[a.name]["eligible"]]
+    stuck += [
+        frappe._dict(reference_doctype=d.doctype, reference_name=d.name, workflow_state=d.state)
+        for d in stranded_documents()
+    ]
     if not stuck:
         return
 
@@ -634,9 +832,10 @@ def flag_stuck_approvals():
     )
     subject = _("{0} approval(s) have nobody able to act on them").format(len(stuck))
     message = (
-        "<p>" + escape_html(_("No enabled user who holds the approving role may open these documents, "
-                              "so they are waiting on nobody. Grant access, or reassign the approver "
-                              "from the document (Workflow > Reassign Approver).")) + "</p><ul>" + lines + "</ul>"
+        "<p>" + escape_html(_("These documents are waiting on nobody: no user holding the approving role may "
+                              "open them, or the workflow has no step for them. Grant access, reassign "
+                              "the approver from the document (Workflow > Reassign Approver), or correct "
+                              "the workflow.")) + "</p><ul>" + lines + "</ul>"
     )
     _notify_users(managers, subject, message, None, "Administrator")
 

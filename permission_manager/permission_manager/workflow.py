@@ -18,7 +18,7 @@ import frappe
 from frappe import _
 from frappe.model.docstatus import DocStatus
 from frappe.model.document import Document
-from frappe.utils import cint, today
+from frappe.utils import cint, escape_html, today
 
 
 # ─── Doctype allow-list cache ─────────────────────────────────────────────────
@@ -780,6 +780,7 @@ def apply_workflow(doc, action: str, comment: str = None, priority: str = None):
                 f"<strong style='color:#1565c0;'>💬 Note:</strong> <em style='color:#666;'>{comment}</em></div>"
             )
 
+    comment_html += _behalf_note(user, transition, doc)
     doc.add_comment("Workflow", comment_html)
 
     if not is_return:
@@ -790,6 +791,24 @@ def apply_workflow(doc, action: str, comment: str = None, priority: str = None):
         notify_initiator(doc, action, comment, current_state, next_state, old_docstatus, user,
                          submitter_before)
     return doc
+
+
+def _behalf_note(user: str, transition, doc) -> str:
+    """"On behalf of X", when a substitute acted through a role they do not hold themselves. The
+    record named only the substitute, so nobody could later say under what authority."""
+    if transition.get("approver_type") != "Role" or transition.get("allowed") in frappe.get_roles(user):
+        return ""
+    try:
+        from .api.approver_away import covering_for_doc
+
+        original = covering_for_doc(user, transition.get("allowed"), doc)
+    except Exception:
+        frappe.clear_last_message()
+        return ""
+    if not original:
+        return ""
+    name = frappe.get_cached_value("User", original, "full_name") or original
+    return "<div style='margin-top:4px;color:#555;'>" + _("On behalf of {0}").format(escape_html(name)) + "</div>"
 
 
 def _notify_return_for_correction(doc, submitter: str, returned_by: str, reason: str):

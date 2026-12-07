@@ -8,12 +8,13 @@ from frappe.desk.notifications import clear_doctype_notifications
 from frappe.email.doctype.email_template.email_template import get_email_template
 from frappe.model.document import Document
 from frappe.query_builder import DocType
-from frappe.utils import get_datetime, get_url
+from frappe.utils import get_datetime, get_url, now_datetime
 from frappe.utils.background_jobs import enqueue
 from frappe.utils.data import get_link_to_form
 from frappe.utils.user import get_users_with_role
 from frappe.utils.verified_command import get_signed_params, verify_request
 
+from ...api.inbox_rules import is_approval_step
 from ...workflow import (
     apply_workflow,
     clear_workflow_doctype_cache,
@@ -179,6 +180,7 @@ def process_workflow_actions(doc, state):
         frappe.qb.update(_WA)
         .set(_WA.status, "Completed")
         .set(_WA.completed_by, frappe.session.user)
+        .set(_WA.modified, now_datetime())
         .where(
             (_WA.reference_doctype == doc.get("doctype"))
             & (_WA.reference_name == doc.get("name"))
@@ -219,7 +221,10 @@ def process_workflow_actions(doc, state):
 
     # Build resolved assignments: list of (approver_type, approver, assigned_to, for_submitter)
     assignments = _resolve_transition_assignments(next_transitions, doc, workflow)
-    create_workflow_actions_for_assignments(assignments, doc, priority=action_priority)
+    create_workflow_actions_for_assignments(
+        assignments, doc, priority=action_priority,
+        announce=_announces(workflow, current_state, next_transitions),
+    )
 
     if send_email_alert(workflow) and frappe.db.get_value(
         "PM Workflow Document State",
@@ -234,6 +239,22 @@ def process_workflow_actions(doc, state):
             enqueue_after_commit=True,
             now=frappe.flags.in_test,
         )
+
+
+def _announces(workflow, state, transitions) -> bool:
+    """Whether reaching this state is something to tell approvers about: not an unsent draft, a
+    document back with its author, or an optional change to a finished one."""
+    try:
+        from ...api.approvals import _start_states
+
+        doctype = frappe.get_cached_value("PM Workflow", workflow, "document_type")
+        start = _start_states([workflow], {workflow: doctype}).get(workflow, set())
+        meta = {t.action: {"is_return": t.get("is_return_for_correction")} for t in transitions}
+        return is_approval_step(list(meta), state in start, meta)
+    except Exception:
+        # a missed alert is worse than an extra one
+        frappe.clear_last_message()
+        return True
 
 
 def update_completed_workflow_actions(doc, user=None, workflow=None, workflow_state=None):
@@ -296,6 +317,7 @@ def update_completed_workflow_actions_using_role(user=None, workflow_action=None
             WorkflowAction.completed_by_role,
             approver if approver_type == "Role" else None,
         )
+        .set(WorkflowAction.modified, now_datetime())
         .where(WorkflowAction.name == workflow_action[0].name)
     ).run()
 
@@ -322,6 +344,7 @@ def update_completed_workflow_actions_using_user(doc, user=None):
             frappe.qb.update(WorkflowAction)
             .set(WorkflowAction.status, "Completed")
             .set(WorkflowAction.completed_by, user)
+            .set(WorkflowAction.modified, now_datetime())
             .where(
                 (WorkflowAction.reference_name == doc.get("name"))
                 & (WorkflowAction.reference_doctype == doc.get("doctype"))
@@ -567,7 +590,7 @@ def create_workflow_actions_for_roles(roles, doc, priority="Medium"):
     create_workflow_actions_for_assignments(assignments, doc, priority=priority)
 
 
-def create_workflow_actions_for_assignments(assignments, doc, priority="Medium"):
+def create_workflow_actions_for_assignments(assignments, doc, priority="Medium", announce=True):
     """
     Create PM Workflow Action records from resolved assignments.
 
@@ -599,7 +622,8 @@ def create_workflow_actions_for_assignments(assignments, doc, priority="Medium")
         )
 
     action.insert(ignore_permissions=True)
-    _push_inbox_notifications(assignments, doc)
+    if announce:
+        _push_inbox_notifications(assignments, doc)
 
 
 def _push_inbox_notifications(assignments, doc):
@@ -828,6 +852,14 @@ def forward_workflow_action(action_name, to_user, comment="", return_to_originat
     # The assigned user, a permitted-role approver, or a system manager can forward
     if not _can_act_on(action, frappe.session.user):
         frappe.throw(_("You can only forward actions assigned to you."), frappe.PermissionError)
+    # A role is site-wide: holding it is not access to this document. The person it is assigned to
+    # by name may still pass it on, or an approval stuck on somebody without access could not move.
+    if action.get("assigned_to") != frappe.session.user:
+        from ...api.approvals import _may_read
+
+        if not _may_read(action.reference_doctype, action.reference_name):
+            frappe.throw(_("You cannot open {0} {1}, so you cannot pass its approval on.").format(
+                _(action.reference_doctype), action.reference_name), frappe.PermissionError)
 
     if action.status != "Open":
         frappe.throw(_("This action is no longer open and cannot be forwarded."))
@@ -985,12 +1017,15 @@ def return_adhoc_to_originator(action_name, comment="", responded_action=None):
         if orig_user:
             recipients.append(orig_user)
         elif orig:
+            from ...api.notification_scope import role_recipients
+
+            ref = frappe.get_doc(action.reference_doctype, action.reference_name)
             for row in frappe.get_all(
                 "PM Workflow Action Permitted Role",
                 filters={"parent": orig, "approver_type": "Role"},
                 fields=["approver"],
             ):
-                recipients.extend(get_users_with_role(row.approver))
+                recipients.extend(sorted(role_recipients(row.approver, ref)))
         emails = [
             email
             for email in {frappe.db.get_value("User", u, "email") for u in recipients if u}

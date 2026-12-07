@@ -146,6 +146,91 @@ def pick_bulk_actions(actions, meta) -> dict:
     return {"approve": approve, "reject": reject}
 
 
+# ─── What is really waiting on somebody ──────────────────────────────────────
+# A PM Workflow Action is opened for every state that has a way out, so an unsent draft, a rejected
+# document back with its author and a submitted order somebody MAY ask to cancel all had one, and
+# all of them were counted as "Waiting on you".
+
+_DECISION_RE = re.compile(
+    r"\b(accept|acknowledge|approve|authori[sz]e|confirm|decline|deny|refuse|reject|return|review|"
+    r"sanction|verify)\b",
+    re.IGNORECASE,
+)
+# an action that only asks for something to start
+_ASKING_RE = re.compile(r"^\s*(send|request|resubmit|re-submit|reopen|re-open)\b", re.IGNORECASE)
+
+
+def is_decision_action(action: str) -> bool:
+    """An answer an approver gives. "Send for Approval" is not one: "Approval" is not "Approve"."""
+    return bool(_DECISION_RE.search(action or ""))
+
+
+def is_approval_step(actions, state_is_start: bool, meta=None) -> bool:
+    """Is this a step somebody decides at, going by the actions that leave it?
+
+    `state_is_start` is the workflow's first state or one a document is sent back to: there, only
+    an answer counts. Further along, anything counts except merely asking for something to start
+    ("Send for Approval" on an already approved master).
+    """
+    meta = meta or {}
+    actions = [a for a in actions or [] if a]
+    if any(is_decision_action(a) or _truthy((meta.get(a) or {}).get("is_return")) for a in actions):
+        return True
+    if state_is_start:
+        return False
+    return any(not _ASKING_RE.search(a) for a in actions)
+
+
+def row_bucket(actions, meta, *, state_is_start: bool, docstatus: int, is_waiting: bool,
+               input_only: bool, is_adhoc: bool = False) -> str:
+    """Where an open action belongs on the page, for the person looking at it.
+
+    "decide"    waiting on them: the only rows listed as pending and counted
+    "forwarded" they handed it to somebody else
+    "prepare"   a draft, or one sent back, that still has to be sent
+    "optional"  nothing waits: a finished document somebody may ask to change
+    "blocked"   nothing they can press (not their step, or their own document)
+    """
+    meta = meta or {}
+    if is_waiting:
+        return "forwarded"
+    # a reviewer asked for input answers it whatever the document offers: nothing moves
+    if input_only:
+        return "decide"
+    usable = [a for a in actions or [] if a and not (meta.get(a) or {}).get("self_blocked")]
+    if not usable:
+        return "blocked"
+    # forwarded to them by name: somebody asked, whatever the step is called
+    if is_adhoc or is_approval_step(usable, state_is_start, meta):
+        return "decide"
+    if state_is_start and not _truthy(docstatus):
+        return "prepare"
+    return "optional"
+
+
+# ─── What a workflow note says ───────────────────────────────────────────────
+
+_MOVED_RE = re.compile(r"Moved to\s*</strong>\s*<span[^>]*>(.*?)</span>", re.IGNORECASE | re.DOTALL)
+_EM_RE = re.compile(r"<em[^>]*>(.*?)</em>", re.IGNORECASE | re.DOTALL)
+_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def read_move_comment(html: str) -> tuple:
+    """(what happened, what was said) from a Workflow comment the engine wrote, or ("", "")."""
+    html = html or ""
+    moved = _MOVED_RE.search(html)
+    if moved:
+        outcome = _TAG_RE.sub("", moved.group(1)).strip()
+    elif "Returned for Correction" in html:
+        outcome = "Returned for correction"
+    elif "Withdrawn" in html:
+        outcome = "Withdrawn"
+    else:
+        return "", ""
+    note = _EM_RE.search(html)
+    return outcome, _TAG_RE.sub("", note.group(1)).strip() if note else ""
+
+
 def _truthy(value) -> bool:
     try:
         return bool(int(value or 0))

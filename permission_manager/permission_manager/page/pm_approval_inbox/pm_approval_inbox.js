@@ -16,9 +16,15 @@ frappe.pages["pm-approval-inbox"].on_page_load = function (wrapper) {
 	});
 
 	wrapper.approval_inbox = inbox;
+	// the component has just loaded itself; the show that follows must not ask for it all again
+	wrapper.approval_inbox_fresh = true;
 };
 
 frappe.pages["pm-approval-inbox"].on_page_show = function (wrapper) {
+	if (wrapper.approval_inbox_fresh) {
+		wrapper.approval_inbox_fresh = false;
+		return;
+	}
 	// Reload every time the user navigates back to the page
 	if (wrapper.approval_inbox) {
 		wrapper.approval_inbox.load();

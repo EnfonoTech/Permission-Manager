@@ -18,10 +18,13 @@ from frappe.utils import add_days, cint, cstr, date_diff, flt, getdate, now_date
 
 from permission_manager.permission_manager.api.inbox_rules import (
     categorize,
+    is_approval_step,
     is_negative_action,
     pick_bulk_actions,
     pick_transitions,
+    read_move_comment,
     requires_comment,
+    row_bucket,
     self_approval_blocked,
 )
 
@@ -52,6 +55,17 @@ _AMOUNT_FIELDS = (
 _CURRENCY_FIELDS = ("currency", "paid_from_account_currency", "paid_to_account_currency")
 
 
+def _read_levels(meta):
+    """The permission levels the current user may read on this doctype; None for no restriction."""
+    if getattr(frappe.session, "user", None) == "Administrator":
+        return None
+    try:
+        return {cint(level) for level in meta.get_permlevel_access("read", user=frappe.session.user)}
+    except Exception:
+        frappe.clear_last_message()
+        return set()
+
+
 def _doc_facts(pairs) -> dict:
     """(doctype, name) -> owner, company, party, amount, currency, attachment flag.
 
@@ -70,11 +84,14 @@ def _doc_facts(pairs) -> dict:
             meta = frappe.get_meta(doctype)
         except Exception:
             continue
+        levels = _read_levels(meta)
+
         def present(fieldname):
             # a virtual field has no column to select
             df = meta.get_field(fieldname)
-            return bool(df) and not getattr(df, "is_virtual", 0) and df.fieldtype not in (
-                "Table", "Table MultiSelect")
+            if not df or getattr(df, "is_virtual", 0) or df.fieldtype in ("Table", "Table MultiSelect"):
+                return False
+            return levels is None or not cint(df.get("permlevel")) or cint(df.get("permlevel")) in levels
 
         party_fields = [f for f in _PARTY_FIELDS if present(f)]
         amount_fields = [f for f in _AMOUNT_FIELDS if present(f)]
@@ -336,17 +353,35 @@ def _only_pending_docs(actions: list) -> list:
     return kept
 
 
+def _may_read(doctype: str, docname: str, user: str = None) -> bool:
+    """What the form asks before it shows a document: read permission on this very document.
+
+    A question that cannot be answered is a "no": the page must never describe a document to
+    somebody it could not establish may open it.
+    """
+    try:
+        user = user or frappe.session.user
+        if user == "Administrator":
+            return True
+        doc = frappe.get_cached_doc(doctype, docname)
+        return bool(frappe.has_permission(doctype, "read", doc=doc, user=user))
+    except Exception:
+        frappe.clear_last_message()
+        return False
+
+
 def _documents_user_can_open(pairs, user: str = None) -> set:
     """The (doctype, name) pairs, out of those given, that the current user (or `user`) may open.
 
-    `frappe.get_list`, never `get_all`: the list query applies the doctype's role permissions, the
-    user's User Permissions (Company, Branch, Warehouse ...) and the doctype's own
-    permission_query_conditions, which is how a restricted user is held to their companies. Done
-    as one query per doctype, not one document load per row.
+    Two passes. First `frappe.get_list`, never `get_all`: one query per doctype applies the role
+    permissions, User Permissions on the document's own fields and permission_query_conditions,
+    and throws most of what is not theirs away cheaply. Then each survivor is asked as the form
+    asks (`_may_read`), because the list query does not apply a restriction on a LINE (a cost
+    centre, branch or warehouse on a child row) or a has_permission hook, and rows with buttons
+    were shown for documents that would not open.
 
-    A doctype the user has no read on at all contributes nothing: they cannot open any of it, so
-    none of its rows could be acted on. Any OTHER failure keeps the rows, as `_only_pending_docs`
-    does -- a hiccup must never hide a genuinely pending approval.
+    A doctype the user has no read on at all contributes nothing. A list query that fails for any
+    other reason leaves every name to the second pass, which decides.
     """
     by_doctype: dict = {}
     for doctype, docname in pairs:
@@ -372,7 +407,45 @@ def _documents_user_can_open(pairs, user: str = None) -> set:
         except Exception:
             frappe.clear_last_message()
             openable |= {(doctype, n) for n in names}
-    return openable
+    return {(doctype, name) for doctype, name in openable if _may_read(doctype, name, user)}
+
+
+def _start_states(workflow_names, doctype_of: dict) -> dict:
+    """workflow -> the states a document is in while it is still its author's: the first state,
+    and the ones an approver sends it back to."""
+    start: dict = {name: set() for name in workflow_names}
+    if not start:
+        return start
+    try:
+        first: dict = {}
+        for row in frappe.get_all(
+            "PM Workflow Document State",
+            filters={"parent": ["in", list(start)]},
+            fields=["parent", "state", "idx"],
+            order_by="idx asc",
+        ):
+            if row.parent not in first or cint(row.idx) < first[row.parent][0]:
+                first[row.parent] = (cint(row.idx), row.state)
+        for name, (_idx, state) in first.items():
+            start.setdefault(name, set()).add(state)
+        sent_back = sent_back_states()
+        for name in start:
+            start[name] |= sent_back.get(doctype_of.get(name), set())
+    except Exception:
+        # unknown start states only mean fewer rows are called drafts, never more are hidden
+        frappe.clear_last_message()
+    return start
+
+
+def _strip_document(row: dict) -> dict:
+    """What is left of a row for somebody who may not open the document: which one it is."""
+    row.update({
+        "bucket": "no_access", "party": "", "amount": 0, "amount_display": "", "company": "",
+        "creator": "", "creator_user": "", "holder": "", "waiting_with": "", "covering_for": "",
+        "has_attachment": False, "available_actions": [], "action_meta": {},
+        "bulk_approve": "", "bulk_reject": "",
+    })
+    return row
 
 
 # ─── Main API ─────────────────────────────────────────────────────────────────
@@ -473,6 +546,8 @@ def get_my_pending_approvals() -> dict:
     if not ladder:
         return data
 
+    for item in ladder:
+        item["bucket"] = "decide"
     grouped = {g["label"]: list(g["items"]) for g in data["groups"]}
     grouped.setdefault("Approval Pending", []).extend(ladder)
     for items in grouped.values():
@@ -482,7 +557,13 @@ def get_my_pending_approvals() -> dict:
     return {
         "groups": [{"label": cat, "items": grouped[cat]} for cat in category_order if cat in grouped],
         "total": data["total"] + len(ladder),
+        "needs_you": data.get("needs_you", 0) + len(ladder),
+        "others": data.get("others", []),
     }
+
+
+def _nothing_pending() -> dict:
+    return {"groups": [], "total": 0, "needs_you": 0, "others": []}
 
 
 def _pm_pending_approvals() -> dict:
@@ -491,18 +572,23 @@ def _pm_pending_approvals() -> dict:
 
     Response shape:
     {
-        "total": int,
+        "total": int,          # rows in groups
+        "needs_you": int,      # of those, the ones waiting on this user (bucket "decide")
         "groups": [
             {
                 "label": "Approval Pending",
-                "items": [ { ... }, ... ]
+                "items": [ { ... , "bucket": "decide" | "forwarded" }, ... ]
             },
             ...
-        ]
+        ],
+        "others": [ { ... , "bucket": "prepare" | "blocked" | "no_access" }, ... ]
     }
+
+    `groups` holds only what waits on the user and what they forwarded; drafts, rows with nothing
+    to press and documents they may not open are kept apart so they are never counted as waiting.
     """
     if not frappe.db.table_exists("PM Workflow Action"):
-        return {"groups": [], "total": 0}
+        return _nothing_pending()
 
     user      = frappe.session.user
     user_roles = set(frappe.get_roles(user))
@@ -539,7 +625,7 @@ def _pm_pending_approvals() -> dict:
         fields=action_fields,
     )
     if not actions:
-        return {"groups": [], "total": 0}
+        return _nothing_pending()
 
     # Drop actions whose reference document has left the status its waiting state carries
     # (a draft-state action on a document since submitted, or anything since cancelled): they
@@ -547,7 +633,7 @@ def _pm_pending_approvals() -> dict:
     # submitted-status state (a cancellation request) stays.
     actions = _only_pending_docs(actions)
     if not actions:
-        return {"groups": [], "total": 0}
+        return _nothing_pending()
 
     # ── Step 2: load permitted_roles for all actions in one query ──────────────
     perm_rows = frappe.get_all(
@@ -691,12 +777,14 @@ def _pm_pending_approvals() -> dict:
     # a user whose User Permissions (Company, Branch, ...) or the doctype's own permission rules
     # keep them off it. Hold the role-routed rows to documents the user may actually open.
     #
-    # Only the rows that arrived through a role. One pinned to this very user (the approver
-    # matrix, a reassignment, an ad-hoc forward, a forward they made) was a deliberate choice of
-    # a named person, and quietly dropping it would leave a document waiting on nobody.
-    if by_role_only and not is_admin:
+    # A role-routed row for a document the user may not open is not theirs: dropped. One pinned to
+    # this very user (the approver matrix, a reassignment, an ad-hoc forward, a forward they made)
+    # was a deliberate choice of a named person, and quietly dropping it would leave a document
+    # waiting on nobody -- it stays, saying only which document it is (see _strip_document).
+    openable: set = set()
+    if my_actions and not is_admin:
         openable = _documents_user_can_open(
-            (a.reference_doctype, a.reference_name) for a in my_actions if a.name in by_role_only
+            (a.reference_doctype, a.reference_name) for a in my_actions
         )
         my_actions = [
             a for a in my_actions
@@ -742,7 +830,7 @@ def _pm_pending_approvals() -> dict:
         my_actions = kept
 
     if not my_actions:
-        return {"groups": [], "total": 0}
+        return _nothing_pending()
 
     # ── Step 4: bulk-load PM Workflow transitions for relevant doctypes ─────────
     unique_doctypes = list({a.reference_doctype for a in my_actions})
@@ -789,6 +877,10 @@ def _pm_pending_approvals() -> dict:
             name = None
         return name if name in names else names[0]
 
+    start_states = _start_states(
+        [wf.name for wf in workflows], {wf.name: wf.document_type for wf in workflows}
+    )
+
     # ── Step 5: enrich every action ────────────────────────────────────────────
     today_dt = now_datetime()
     results  = []
@@ -834,10 +926,10 @@ def _pm_pending_approvals() -> dict:
         waiting_days = int((today_dt - act.creation).total_seconds() / 86400) if act.creation else doc_days
 
         # Available transitions: the ones the engine would let THIS user perform from the state,
-        # so a role that may only approve is not offered somebody else's escalation. If no role
-        # matches -- a workflow edited since the action was created -- every action of the state
-        # is considered and the engine decides, as before. Conditions are then applied as the
-        # engine applies them, so each button describes the branch the document would take.
+        # so a role that may only approve is not offered somebody else's escalation. If none is
+        # theirs -- a workflow edited since the action was created -- nothing is offered: the
+        # engine would refuse the click. Conditions are then applied as the engine applies them,
+        # so each button describes the branch the document would take.
         wf_name     = _workflow_of(act)
         state_trans = by_wf_state.get((wf_name, state), []) if wf_name else []
         if is_admin or act.get("is_adhoc") or cint(act.get("is_reassigned")):
@@ -846,7 +938,7 @@ def _pm_pending_approvals() -> dict:
             roles = set(user_roles)
             if act.name in by_cover:
                 roles.add(by_cover[act.name][0])
-            eligible = [t for t in state_trans if _transition_eligible(t, act, user, roles)] or state_trans
+            eligible = [t for t in state_trans if _transition_eligible(t, act, user, roles)]
 
         avail_all: list = []
         action_meta: dict = {}
@@ -881,7 +973,14 @@ def _pm_pending_approvals() -> dict:
 
         is_return = (doctype, docname) in returns
 
+        bucket = row_bucket(
+            avail_all, action_meta, state_is_start=state in start_states.get(wf_name, set()),
+            docstatus=cint(fact.get("docstatus")), is_waiting=is_waiting, input_only=input_only,
+            is_adhoc=bool(act.get("is_adhoc")),
+        )
+
         results.append({
+            "bucket":            bucket,
             "waiting_days":      waiting_days,
             "doc_days":          doc_days,
             "waiting_since":     frappe.utils.format_datetime(act.creation, "dd/MM/yy HH:mm")
@@ -923,14 +1022,31 @@ def _pm_pending_approvals() -> dict:
             "waiting_with":      holder,
         })
 
-    # ── Step 6: sort within each category then group ────────────────────────────
+    # ── Step 6: keep what waits apart from what does not, then sort and group ──
+    listed, others = [], []
+    pinned_to_me = {a.name for a in my_actions if a.assigned_to == user}
+    for r in results:
+        if not is_admin and (r["doctype"], r["docname"]) not in openable:
+            others.append(_strip_document(r))
+        elif r["bucket"] in ("decide", "forwarded"):
+            listed.append(r)
+        elif r["bucket"] == "prepare":
+            others.append(r)
+        elif r["bucket"] == "blocked" and (is_admin or r["name"] in pinned_to_me):
+            # named for them but nothing to press: somebody has to hear about it
+            others.append(r)
+
     category_order = ["Approval Pending", "Decision Pending", "Acknowledgement Pending"]
     grouped: dict  = {}
-    for r in results:
+    for r in listed:
         grouped.setdefault(r["category"], []).append(r)
 
+    def _order(x):
+        return (_PRIORITY_WEIGHT.get(x["priority"], 3), -x["days"])
+
     for items in grouped.values():
-        items.sort(key=lambda x: (_PRIORITY_WEIGHT.get(x["priority"], 3), -x["days"]))
+        items.sort(key=_order)
+    others.sort(key=_order)
 
     return {
         "groups": [
@@ -938,7 +1054,9 @@ def _pm_pending_approvals() -> dict:
             for cat in category_order
             if cat in grouped
         ],
-        "total": len(results),
+        "total": len(listed),
+        "needs_you": sum(1 for r in listed if r["bucket"] == "decide"),
+        "others": others,
     }
 
 
@@ -1202,20 +1320,8 @@ def get_colleague_approvals(limit: int = 200, from_date: str = None, to_date: st
         rows = [r for r in rows
                 if ((r.reference_doctype, r.reference_name) in returns) == bool(picked_is_return)]
 
-    # only documents this user may open: get_list, never get_all, so user permissions hold
-    by_doctype = {}
-    for r in rows:
-        by_doctype.setdefault(r.reference_doctype, set()).add(r.reference_name)
-    visible = set()
-    for doctype, docnames in by_doctype.items():
-        try:
-            names = list(docnames)
-            for start in range(0, len(names), 500):
-                for name in frappe.get_list(doctype, filters={"name": ["in", names[start:start + 500]]},
-                                            pluck="name", limit_page_length=0):
-                    visible.add((doctype, name))
-        except Exception:
-            frappe.clear_last_message()
+    # only documents this user may open
+    visible = _documents_user_can_open((r.reference_doctype, r.reference_name) for r in rows)
     rows = [r for r in rows if (r.reference_doctype, r.reference_name) in visible]
 
     keep_docs = set()
@@ -1299,6 +1405,43 @@ def _dedupe_actions(rows):
     return kept
 
 
+def _state_fields() -> dict:
+    """doctype -> the field its active workflow keeps the state in."""
+    try:
+        return {
+            w.document_type: w.workflow_state_field or "workflow_state"
+            for w in frappe.get_all("PM Workflow", filters={"is_active": 1},
+                                    fields=["document_type", "workflow_state_field"])
+        }
+    except Exception:
+        frappe.clear_last_message()
+        return {}
+
+
+def _moves_made(pairs) -> dict:
+    """((doctype, name), user) -> the latest thing that user did to that document, from the notes
+    the engine writes: what happened, what they said, and when."""
+    by_doctype: dict = {}
+    for doctype, docname in pairs:
+        by_doctype.setdefault(doctype, set()).add(docname)
+    out: dict = {}
+    for doctype, docnames in by_doctype.items():
+        names = list(docnames)
+        for start in range(0, len(names), 500):
+            for c in frappe.get_all(
+                "Comment",
+                filters={"reference_doctype": doctype, "comment_type": "Workflow",
+                         "reference_name": ["in", names[start:start + 500]]},
+                fields=["reference_doctype", "reference_name", "owner", "creation", "content"],
+                order_by="creation asc",
+            ):
+                outcome, note = read_move_comment(c.content)
+                if outcome:
+                    out[((c.reference_doctype, c.reference_name), c.owner)] = frappe._dict(
+                        outcome=outcome, note=note[:280], on=c.creation)
+    return out
+
+
 def _shape_history(rows, all_users=False):
     """Turn action records into display rows.
 
@@ -1308,6 +1451,11 @@ def _shape_history(rows, all_users=False):
     """
     users = {r.completed_by for r in rows if r.completed_by}
     users |= {r.get("for_submitter") for r in rows if r.get("for_submitter")}
+    pairs = {(r.reference_doctype, r.reference_name) for r in rows}
+    # party, amount and what was said are only for somebody who may open the document today
+    readable = _documents_user_can_open(pairs) if pairs else set()
+    facts = _doc_facts(readable) if readable else {}
+    moves = _moves_made(pairs)
     names = {}
     if users:
         for u in frappe.get_all("User", filters={"name": ["in", list(users)]},
@@ -1319,13 +1467,15 @@ def _shape_history(rows, all_users=False):
     for r in rows:
         by_doctype.setdefault(r.reference_doctype, set()).add(r.reference_name)
     current: dict = {}
+    state_fields = _state_fields()
     for dt, docnames in by_doctype.items():
         try:
-            if not frappe.get_meta(dt).has_field("workflow_state"):
+            field = state_fields.get(dt, "workflow_state")
+            if not frappe.get_meta(dt).has_field(field):
                 continue
             for d in frappe.get_all(dt, filters={"name": ["in", list(docnames)]},
-                                    fields=["name", "workflow_state"]):
-                current[(dt, d.name)] = d.workflow_state or ""
+                                    fields=["name", field]):
+                current[(dt, d.name)] = d.get(field) or ""
         except Exception:
             # a doctype that has since been removed should not take the whole tab down
             continue
@@ -1334,18 +1484,26 @@ def _shape_history(rows, all_users=False):
 
     out = []
     for r in rows:
-        is_return = (r.reference_doctype, r.reference_name) in returns
+        key = (r.reference_doctype, r.reference_name)
+        is_return = key in returns
+        fact = facts.get(key) or frappe._dict()
+        move = moves.get((key, r.completed_by)) or frappe._dict()
         row = {
+            "party": fact.get("party") or "",
+            "amount_display": _format_amount(fact.get("amount"), fact.get("currency")),
+            "outcome": move.get("outcome") or "",
+            "note": (move.get("note") or "") if key in readable else "",
             "name": r.name,
             "doctype": r.reference_doctype,
             "transaction": transaction_label(r.reference_doctype, is_return),
             "transaction_filter": transaction_filter_value(r.reference_doctype, is_return),
             "docname": r.reference_name,
             "action_state": r.workflow_state,
-            "current_state": current.get((r.reference_doctype, r.reference_name), ""),
+            "current_state": current.get(key, "") if key in readable else "",
             "role": r.completed_by_role or ("Direct" if r.completed_by else "—"),
             "completed_by": names.get(r.completed_by, "") if r.completed_by else "",
-            "date": frappe.utils.format_datetime(r.modified, "dd/MM/yy HH:mm"),
+            # rows closed before this release were never re-stamped: the note says when it was done
+            "date": frappe.utils.format_datetime(move.get("on") or r.modified, "dd/MM/yy HH:mm"),
             "doc_url": "/app/%s/%s" % (_safe_slug(r.reference_doctype), r.reference_name),
             "event_count": cint(r.get("event_count") or 1),
         }
@@ -1431,6 +1589,38 @@ def get_approval_analytics() -> dict:
     }
 
 
+def _approval_steps_only(actions: list) -> list:
+    """The open actions that sit at a step somebody decides at (see inbox_rules.is_approval_step).
+    One that cannot be judged is kept."""
+    try:
+        workflows = frappe.get_all("PM Workflow", filters={"is_active": 1},
+                                   fields=["name", "document_type"])
+        doctype_of = {w.name: w.document_type for w in workflows}
+        if not doctype_of:
+            return actions
+        leaving: dict = {}
+        for t in frappe.get_all(
+            "PM Workflow Transition",
+            filters={"parent": ["in", list(doctype_of)]},
+            fields=["parent", "state", "action"],
+        ):
+            leaving.setdefault((doctype_of.get(t.parent), t.state), []).append(t.action)
+        start: dict = {}
+        for name, states in _start_states(list(doctype_of), doctype_of).items():
+            start.setdefault(doctype_of[name], set()).update(states)
+    except Exception:
+        frappe.clear_last_message()
+        return actions
+
+    def decides(a):
+        actions_here = leaving.get((a.reference_doctype, a.workflow_state))
+        if actions_here is None:
+            return True
+        return is_approval_step(actions_here, a.workflow_state in start.get(a.reference_doctype, set()))
+
+    return [a for a in actions if decides(a)]
+
+
 def _site_pending(today):
     """(oldest rows, how many are open, how many are overdue) across the site."""
     open_actions = frappe.get_all(
@@ -1439,6 +1629,7 @@ def _site_pending(today):
         fields=["reference_doctype", "reference_name", "workflow_state", "creation"],
         order_by="creation asc",
     )
+    open_actions = _approval_steps_only(open_actions)
     # counted over every open row; counting the listed ten could never report more than ten
     overdue = sum(1 for a in open_actions if (today - a.creation).days > _OVERDUE_DAYS)
 
@@ -1468,6 +1659,7 @@ def _my_desk():
         i for group in get_my_pending_approvals()["groups"] for i in group["items"]
         if not i.get("is_waiting")
     ]
+    # `groups` holds decisions and forwards only, so drafts never reach these figures
     items.sort(key=lambda i: -i["days"])
     keys = ("doctype", "transaction", "docname", "state", "days", "doc_url")
     rows = [{k: i.get(k) for k in keys} for i in items[:_LONGEST_PENDING]]
@@ -1561,7 +1753,8 @@ def send_approval_reminders():
 
     from permission_manager.permission_manager.api.workflow_automation import sla_for
 
-    for action in open_actions:
+    # an unsent draft or a document back with its author is not an approval anybody is late with
+    for action in _approval_steps_only(open_actions):
         candidates = wf_by_dt.get(action.reference_doctype)
         if not candidates:
             continue
@@ -1614,10 +1807,14 @@ def _send_sla_email(action, perm_map: dict, wf, age_days: int, escalated: bool, 
     else:
         from permission_manager.permission_manager.api.approver_away import hand_to_substitutes
 
+        from permission_manager.permission_manager.api.notification_scope import users_who_may_open
+
         for p in perm_map.get(action.name, []):
             if p.approver_type == "Role":
-                holders = frappe.utils.user.get_users_with_role(p.approver)[:10]
                 ref = frappe._dict(doctype=doctype, name=docname)
+                holders = frappe.utils.user.get_users_with_role(p.approver)
+                # a reminder names the document: only for holders who could open it
+                holders = sorted(users_who_may_open(ref, holders))[:10]
                 for u in hand_to_substitutes(holders, p.approver, ref):
                     email = frappe.db.get_value("User", u, "email")
                     if email:
@@ -1717,8 +1914,10 @@ def _shortest_path(edges: dict, start: str, targets: set) -> list:
     return []
 
 
-def _role_holders(roles) -> list:
-    """Enabled users holding each role, so a stalled approval has a name to chase.
+def _role_holders(roles, doc=None) -> list:
+    """Enabled users holding each role, so a stalled approval has a name to chase. With `doc`,
+    only those who may open it: a role is site-wide, a document is not, and naming every holder
+    listed people of other companies who could never act on it.
 
     Two queries for any number of roles (it was one per holder), so every step of a chain can
     carry its people."""
@@ -1733,11 +1932,41 @@ def _role_holders(roles) -> list:
         for u in frappe.get_all("User", filters={"name": ["in", users[start:start + 500]], "enabled": 1},
                                 fields=["name", "full_name"]):
             info[u.name] = u.full_name or u.name.split("@")[0]
+    if doc is not None:
+        from permission_manager.permission_manager.api.notification_scope import users_who_may_open
+
+        able = users_who_may_open(doc, sorted(info))
+        info = {user: name for user, name in info.items() if user in able}
     out = []
     for role in roles:
         people = sorted({h.parent for h in has if h.role == role and h.parent in info})
         out.append({"role": role, "users": [{"user": u, "full_name": info[u]} for u in people],
                     "count": len(people)})
+    return out
+
+
+def _events_from_comments(doctype: str, docname: str) -> list:
+    """The trail of a document whose doctype keeps no Version rows (Track Changes off), read from
+    the notes the engine writes on every move."""
+    out = []
+    for c in frappe.get_all(
+        "Comment",
+        filters={"reference_doctype": doctype, "reference_name": docname, "comment_type": "Workflow"},
+        fields=["owner", "creation", "content"],
+        order_by="creation asc",
+    ):
+        outcome, _note = read_move_comment(c.content)
+        if not outcome:
+            continue
+        out.append({
+            "by": frappe.db.get_value("User", c.owner, "full_name") or (c.owner or "").split("@")[0],
+            "user": c.owner or "",
+            "role": "",
+            "state": "",
+            "to_state": outcome,
+            "action": _("Moved to {0}").format(_(outcome)),
+            "on": frappe.utils.format_datetime(c.creation, "dd/MM/yy HH:mm"),
+        })
     return out
 
 
@@ -1846,11 +2075,15 @@ def get_document_lifecycle(doctype: str, docname: str) -> dict:
         if was:
             done_by[was] = who
 
+    if not events:
+        events = _events_from_comments(doctype, docname)
+
     cur_idx = chain_states.index(current) if current in chain_states else 0
     # A document that has reached a submitting state is finished: marking that last step
     # "current" would draw it as still waiting on somebody.
     finished = current in finals or cint(doc.get("docstatus")) == 1
-    all_holders = {r["role"]: r for r in _role_holders({r for st in chain_states for r in roles_at.get(st, [])})}
+    all_holders = {r["role"]: r for r in _role_holders(
+        {r for st in chain_states for r in roles_at.get(st, [])}, doc=doc)}
     holders_of = {st: [all_holders[r] for r in sorted(roles_at.get(st, [])) if r in all_holders]
                   for st in chain_states}
     chain = []
@@ -1866,7 +2099,8 @@ def get_document_lifecycle(doctype: str, docname: str) -> dict:
             "final": st in finals,
         })
 
-    return {"chain": chain, "roles": holders_of.get(current) or _role_holders(roles_at.get(current, set())),
+    return {"chain": chain,
+            "roles": holders_of.get(current) or _role_holders(roles_at.get(current, set()), doc=doc),
             "events": events, "current": current, "finished": bool(finished)}
 
 
@@ -1982,9 +2216,10 @@ def get_sent_back_documents(all_users: int = 0, from_date: str = None, to_date: 
     # row count is bounded by `limit` regardless.
     window = _history_window(from_date, to_date) if not (_blank(from_date) and _blank(to_date)) else {}
 
-    # Stock Entry is excluded here for the same reason the inbox excludes it: its approvals live
-    # in the Warehouse Dashboard, and a storekeeper looking there should not have to look twice.
-    hidden = set(_hidden_doctypes()) | {"Stock Entry"}
+    # Stock Entry approvals are decided on the Warehouse Dashboard, but a transfer sent back to the
+    # person who raised it had no list anywhere, so it is listed here.
+    hidden = set(_hidden_doctypes())
+    state_fields = _state_fields()
     rows = []
 
     for doctype, states in sent_back_states().items():
@@ -1992,14 +2227,16 @@ def get_sent_back_documents(all_users: int = 0, from_date: str = None, to_date: 
             continue
 
         meta = frappe.get_meta(doctype)
-        if not meta.get_field("workflow_state"):
+        # the workflow names the field: masters keep theirs elsewhere and never appeared here
+        field = state_fields.get(doctype, "workflow_state")
+        if not meta.get_field(field):
             continue
 
-        filters = dict({"workflow_state": ("in", list(states)), "docstatus": 0}, **window)
+        filters = dict({field: ("in", list(states)), "docstatus": 0}, **window)
         if team_users is not None:
             # in the query, so other people's sent-back documents cannot crowd the team's out
             filters["owner"] = ("in", list(team_users))
-        fields = ["name", "owner", "modified", "workflow_state"]
+        fields = ["name", "owner", "modified", field]
         if meta.get_field("company"):
             fields.append("company")
 
@@ -2017,6 +2254,7 @@ def get_sent_back_documents(all_users: int = 0, from_date: str = None, to_date: 
             del frappe.local.message_log[queued:]
             continue
 
+        mine = []
         for doc in candidates:
             history = frappe.get_all(
                 "PM Workflow Action",
@@ -2036,7 +2274,15 @@ def get_sent_back_documents(all_users: int = 0, from_date: str = None, to_date: 
                     continue
             elif not all_users and submitter != user and doc.owner != user:
                 continue
+            mine.append((doc, submitter))
 
+        # the list query does not see a restriction on a line: ask for each document
+        openable = _documents_user_can_open((doctype, doc.name) for doc, _s in mine)
+        mine = [(doc, submitter) for doc, submitter in mine if (doctype, doc.name) in openable]
+        facts = _doc_facts((doctype, doc.name) for doc, _s in mine) if mine else {}
+
+        for doc, submitter in mine:
+            fact = facts.get((doctype, doc.name)) or frappe._dict()
             reason = _sent_back_reason(doctype, doc.name)
             is_return = (doctype, doc.name) in _returns_among([(doctype, doc.name)])
             rows.append({
@@ -2044,7 +2290,9 @@ def get_sent_back_documents(all_users: int = 0, from_date: str = None, to_date: 
                 "transaction": transaction_label(doctype, is_return),
                 "transaction_filter": transaction_filter_value(doctype, is_return),
                 "docname": doc.name,
-                "state": doc.workflow_state,
+                "state": doc.get(field),
+                "party": fact.get("party") or "",
+                "amount_display": _format_amount(fact.get("amount"), fact.get("currency")),
                 "submitted_by": frappe.db.get_value("User", submitter, "full_name") or submitter,
                 "days": max(date_diff(nowdate(), reason.get("sent_back_on") or doc.modified), 0),
                 "doc_url": "/app/%s/%s" % (_safe_slug(doctype), doc.name),

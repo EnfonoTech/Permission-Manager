@@ -72,7 +72,10 @@ class TestAdhocForwardVisibility(FrappeTestCase):
     def _rows_for_doc(self, docname):
         frappe.set_user("Administrator")
         payload = get_my_pending_approvals()
-        return [r for g in payload["groups"] for r in g["items"] if r["docname"] == docname]
+        # these fixtures use states no transition leaves, so their rows are kept apart from the
+        # ones waiting on somebody
+        rows = [r for g in payload["groups"] for r in g["items"]] + payload.get("others", [])
+        return [r for r in rows if r["docname"] == docname]
 
     def test_adhoc_row_is_not_labelled_administrator(self):
         original = _action(self.ref_doctype, self.ref_name, self.state, status="Forwarded", completed_by="Administrator")

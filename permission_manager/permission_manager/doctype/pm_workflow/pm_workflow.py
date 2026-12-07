@@ -23,12 +23,24 @@ class PMWorkflow(Document):
         # process_workflow_actions stamps such a document anyway the next time it is saved.
         if not self.flags.get("skip_default_state_stamp"):
             self.update_default_workflow_status()
+        self.restore_missing_approvals()
 
     def on_trash(self):
         from ...workflow import clear_workflow_doctype_cache
         clear_workflow_doctype_cache()
 
     # ── Helpers ────────────────────────────────────────────────────────────────
+
+    def restore_missing_approvals(self):
+        """A transition added here may be the one documents are already waiting for: they have no
+        action row, so nobody would ever see them."""
+        if not self.is_active:
+            return
+        frappe.enqueue(
+            "permission_manager.permission_manager.api.approval_requests.heal_stranded_approvals",
+            workflow=self.name,
+            enqueue_after_commit=True,
+        )
 
     def create_custom_field_for_workflow_state(self):
         """Create a hidden Custom Field for the workflow state if it does not exist."""

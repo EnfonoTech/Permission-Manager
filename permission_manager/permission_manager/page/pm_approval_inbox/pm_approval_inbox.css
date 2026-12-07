@@ -187,6 +187,7 @@
 .ps-ai-modern .ps-ai-ctx-banner { padding: 10px 14px; border-radius: 12px; border: 1px solid #fbd9a5;
     background: var(--ai-amber-bg); color: var(--ai-amber); font-size: 12px; }
 .ps-ai-modern .ps-ai-ctx-banner span + span { margin-left: 14px; }
+.ps-ai-stock-note { font-size: 12px; color: var(--ai-muted); padding: 0 2px; }
 
 /* body */
 .ps-ai-modern .ps-ai-body { padding: 0; gap: 14px; overflow: visible; }
@@ -362,6 +363,10 @@ tr.is-open .ps-ai-chev { transform: rotate(90deg); }
 .ps-ai-sec.is-upcoming { --ai-tone: #475569; --ai-tone-bg: #eef2f6; border-style: dashed; }
 .ps-ai-sec-note { font-size: 12px; font-weight: 400; }
 .ps-ai-list tr.ps-ai-row.is-upcoming td.c-doc .ps-ai-docno { font-weight: 500; }
+
+/* not waiting on you: closed sections under the decisions */
+.ps-ai-sec.is-aside { border-style: dashed; }
+.ps-ai-list tr.ps-ai-row.is-aside td.c-doc .ps-ai-docno { font-weight: 500; }
 
 /* ── Phones ─────────────────────────────────────────────────────────────────── */
 @media (max-width: 767px) {
