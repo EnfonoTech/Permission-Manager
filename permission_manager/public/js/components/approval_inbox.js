@@ -130,6 +130,11 @@ export class ApprovalInbox {
         this._from_date       = "";
         this._to_date         = "";
         this._f               = { category: "", company: "", priority: "", role: "", creator: "", state: "", flag: "" };
+        // Pending opens on the company of the user's Session Defaults (else the site default), so an
+        // approver of two companies is not shown both companies' documents and currencies side by
+        // side. Set once: "All companies" or the chip's x shows everything until the page reloads,
+        // and _render_filter_bar drops a company with nothing waiting, so no work is ever hidden.
+        this._f.company       = frappe.defaults.get_user_default("Company") || "";
         this._sort_key        = "";
         this.collapsed        = {};
         this._requests_count  = null;
@@ -356,18 +361,29 @@ export class ApprovalInbox {
             }
         }
         const count = chips.length;
+        // with one company picked, say how many wait in the others and offer them in one click
+        const others = tab === "pending" && this._f.company
+            ? (this.items || []).filter((i) => i.company && i.company !== this._f.company).length : 0;
         this.wrapper.find(".ps-ai-filter-count").text(count || "").toggle(!!count);
         this.wrapper.find(".ps-ai-chips").html(
             chips.map((c) => `<span class="ps-ai-chip">${esc(c.label)}<button class="ps-ai-chip-x"
                 data-key="${esc(c.key)}" title="${__("Remove")}">×</button></span>`).join("")
+            + (others ? `<button class="ps-ai-chip-clear" data-key="f:company">${__("All companies (+{0})", [others])}</button>` : "")
             + (count > 1 ? `<button class="ps-ai-chip-clear" data-key="__all">${__("Clear all")}</button>` : "")
         ).toggle(count > 0);
+    }
+
+    // The Pending rows of the chosen company, all of them when none is chosen: what the tiles and
+    // the Pending badge count, so the numbers on screen agree with the list under them.
+    _in_company(items) {
+        const company = this._f.company;
+        return company ? items.filter((i) => i.company === company) : items;
     }
 
     // The four tiles: counts from the pending list (and the requests badge); the one whose
     // shortcut is on is marked.
     _paint_tiles() {
-        const items = this.items || [];
+        const items = this._in_company(this.items || []);
         const n = {
             all: items.length,
             high: items.filter((i) => ["High", "Urgent", "Critical"].includes(i.priority)).length,
@@ -520,7 +536,8 @@ export class ApprovalInbox {
         if (!this.data) return;
         const items = this.items;
 
-        this.wrapper.find(".ps-ai-total-badge").text(items.length || "").toggle(!!items.length);
+        const in_company = this._in_company(items).length;
+        this.wrapper.find(".ps-ai-total-badge").text(in_company || "").toggle(!!in_company);
 
         // One option per transaction as a human reads it, so a credit note is offered as
         // "Sales Return" and picking it leaves the sales behind.
@@ -1496,7 +1513,8 @@ export class ApprovalInbox {
             $sec.toggle(n > 0);
         });
         const total = this.items.length;
-        this.wrapper.find(".ps-ai-total-badge").text(total || "").toggle(!!total);
+        const in_company = this._in_company(this.items).length;
+        this.wrapper.find(".ps-ai-total-badge").text(in_company || "").toggle(!!in_company);
         this.wrapper.find(".ps-ai-filter-empty").toggle(total > 0 && shown === 0);
         if (opts && opts.keep_selection) this._update_selection();
     }
