@@ -17,11 +17,7 @@ def get_warehouse_dashboard_data() -> dict:
     user  = frappe.session.user
     roles = set(frappe.get_roles(user))
 
-    warehouses = frappe.db.get_all(
-        "User Permission",
-        filters={"user": user, "allow": "Warehouse", "is_default": 1},
-        pluck="for_value",
-    )
+    warehouses, default_warehouses = _user_warehouses(user)
 
     is_manager = ("System Manager" in roles) or user == "Administrator"
 
@@ -43,6 +39,7 @@ def get_warehouse_dashboard_data() -> dict:
 
     return {
         "warehouses": warehouses,
+        "default_warehouses": default_warehouses,
         "is_manager": is_manager,
         "mr_to_fulfill": mr_to_fulfill,
         "my_mrs": my_mrs,
@@ -62,6 +59,29 @@ def get_warehouse_dashboard_data() -> dict:
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
+
+def _user_warehouses(user: str) -> tuple[list, list]:
+    """Every warehouse the user holds a Warehouse User Permission for, default ones first.
+
+    Only the default permission was read before, so a store keeper with two warehouses saw the
+    dashboard of one and the chips had nothing else to switch to. The dashboard now covers all of
+    them and the chips narrow it to one. A warehouse permitted twice (for different doctypes)
+    is listed once.
+    """
+    rows = frappe.get_all(
+        "User Permission",
+        filters={"user": user, "allow": "Warehouse"},
+        fields=["for_value", "is_default"],
+        order_by="is_default desc, for_value asc",
+    )
+    warehouses, defaults = [], []
+    for row in rows:
+        if row.for_value not in warehouses:
+            warehouses.append(row.for_value)
+        if cint(row.is_default) and row.for_value not in defaults:
+            defaults.append(row.for_value)
+    return warehouses, defaults
+
 
 def _duplicate_transfer_report(limit: int = 20) -> list:
     """Material Requests carrying more transferred quantity than was requested.

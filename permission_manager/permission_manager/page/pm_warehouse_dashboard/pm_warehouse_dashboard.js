@@ -235,9 +235,16 @@ function _draw(page) {
         : (d.pending_approvals || []);
 
     // ── Header ────────────────────────────────────────────────────────
+    // Every warehouse the user is permitted, default first; a chip narrows the page to one.
+    var defaults = d.default_warehouses || [];
     var wh_chips = (d.warehouses || []).map(function (w) {
+        var is_default = defaults.indexOf(w) !== -1;
         var cls = "wh-chip" + (_active_wh === w ? " wh-chip-active" : "");
-        return '<span class="' + cls + '" data-wh="' + e(w) + '">' + e(w) + "</span>";
+        var title = is_default ? __("Default warehouse. Click to show only this warehouse")
+                               : __("Click to show only this warehouse");
+        return '<span class="' + cls + '" data-wh="' + e(w) + '" title="' + e(title) + '">'
+            + e(w) + (is_default ? ' <span class="wh-chip-default">' + __("Default") + "</span>" : "")
+            + "</span>";
     }).join("");
 
     var html = '<div class="wh-dash">';
@@ -627,6 +634,7 @@ function _inject_css() {
 .wh-chip[data-wh]:hover { background: var(--primary-light); border-color: var(--primary); color: var(--primary); }
 .wh-chip-active { background: var(--primary) !important; color: #fff !important; border-color: var(--primary) !important; }
 .wh-chip-muted { color: var(--text-muted); font-weight: 400; }
+.wh-chip-default { font-size: 9px; font-weight: 700; text-transform: uppercase; opacity: .7; margin-left: 2px; }
 .wh-filter-note { font-size: 11px; color: var(--text-muted); display: flex; align-items: center; gap: 4px; }
 .wh-clear-filter { color: var(--primary); cursor: pointer; text-decoration: underline; }
 .wh-date { font-size: 11px; color: var(--text-muted); background: var(--control-bg);
