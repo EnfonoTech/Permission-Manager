@@ -108,6 +108,9 @@ doc_events = {
     # ── Warehouse dashboard real-time notifications ────────────────────────────
     "Material Request": {
         "on_submit": "permission_manager.permission_manager.api.warehouse_notifications.on_material_request_submit",
+        # a request may not be cancelled while a transfer raised against it is still in Draft /
+        # Pending Acceptance: the transfer would be hidden from the warehouse and never accepted
+        "before_cancel": "permission_manager.permission_manager.api.material_request_transfers.block_cancel_while_transfer_open",
     },
     "PM Workflow Action": {
         "after_insert": "permission_manager.permission_manager.api.warehouse_notifications.on_pm_workflow_action_insert",

@@ -319,8 +319,25 @@ def get_my_requests(scope: str = "mine", light: int = 0) -> list:
     listed = {(r["doctype"], r["docname"]) for r in rows}
     rows += [r for r in _stranded_requests(users, team, light) if (r["doctype"], r["docname"]) not in listed]
     if not cint(light):
+        _flag_transfers_on_cancelled_mr(rows)
         rows.sort(key=lambda r: (-r["waiting_days"], r["docname"]))
     return rows
+
+
+def _flag_transfers_on_cancelled_mr(rows: list) -> None:
+    """A stock transfer whose Material Request was cancelled is hidden from the Warehouse
+    Dashboard, so no approver will ever see it. Say so on the author's row instead of "with
+    Stock Manager", and offer no reminder: there is nobody to remind."""
+    from permission_manager.permission_manager.api.material_request_transfers import (
+        cancelled_mrs_of_transfers,
+    )
+
+    dead = cancelled_mrs_of_transfers(r["docname"] for r in rows if r["doctype"] == "Stock Entry")
+    for row in rows:
+        mrs = dead.get(row["docname"]) if row["doctype"] == "Stock Entry" else None
+        row["mr_cancelled"] = ", ".join(mrs) if mrs else ""
+        if mrs:
+            row["can_remind"] = False
 
 
 def _stranded_requests(users: set, team: bool, light: int) -> list:

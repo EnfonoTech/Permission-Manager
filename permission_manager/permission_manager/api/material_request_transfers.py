@@ -18,7 +18,7 @@ transfer is warranted.
 
 import frappe
 from frappe import _
-from frappe.utils import flt
+from frappe.utils import flt, get_link_to_form
 
 # Verdicts, in increasing order of "stop"
 NONE = "none"           # nothing transferred yet — go ahead
@@ -163,3 +163,67 @@ def get_transfer_summary(material_request: str) -> dict:
         # Said once here so the form, a report or a bench console all phrase it the same way
         "headline": _(HEADLINES[verdict]),
     }
+
+
+# ─── Transfers left behind by a cancelled request ─────────────────────────────
+# Steel Force, 2026-12-14: 145 of the 147 transfers sitting in Pending Acceptance pointed at a
+# Material Request that had been cancelled, mostly by the transfer's own author minutes after
+# raising it. The Warehouse Dashboard hides such a transfer (accepting it would fulfil a dead
+# request), while My Requests still showed it to its author as waiting on the warehouse, so the
+# author waited on an approver who could never see it.
+
+def cancelled_mrs_of_transfers(se_names) -> dict:
+    """Stock Entry name -> its Material Request names, for the entries whose linked requests are
+    ALL cancelled (docstatus 2).
+
+    An entry with no request link, or with at least one live linked request, is left out.
+    """
+    se_names = list(se_names or [])
+    if not se_names:
+        return {}
+    rows = frappe.db.sql(
+        """
+        SELECT sed.parent AS se, sed.material_request AS mr, mr.docstatus AS mr_docstatus
+        FROM   `tabStock Entry Detail` sed
+        JOIN   `tabMaterial Request` mr ON mr.name = sed.material_request
+        WHERE  sed.parent IN %(names)s
+          AND  sed.material_request IS NOT NULL
+          AND  sed.material_request != ''
+        """,
+        {"names": se_names},
+        as_dict=True,
+    )
+    by_se: dict = {}
+    for r in rows:
+        by_se.setdefault(r.se, {})[r.mr] = r.mr_docstatus
+    return {
+        se: sorted(mrs)
+        for se, mrs in by_se.items()
+        if mrs and all(status == 2 for status in mrs.values())
+    }
+
+
+def block_cancel_while_transfer_open(doc, method=None):
+    """Material Request before_cancel: refuse while a Stock Entry still in Draft (including one
+    waiting in a PM Workflow state such as Pending Acceptance) is raised against it.
+
+    Cancelling the request would strand that transfer: the Warehouse Dashboard stops offering it
+    and nobody accepts it, while its author still sees it waiting. A submitted transfer is not
+    checked here: ERPNext's own link check already refuses that cancel.
+    """
+    open_transfers = sorted(set(frappe.get_all(
+        "Stock Entry Detail",
+        filters={"material_request": doc.name, "docstatus": 0},
+        pluck="parent",
+    )))
+    if not open_transfers:
+        return
+    message = _("Material Request {0} cannot be cancelled: transfer {1} is still open against it. "
+                "Delete or cancel the transfer first, then cancel this request.")
+    frappe.throw(
+        message.format(
+            frappe.bold(doc.name),
+            ", ".join(get_link_to_form("Stock Entry", name) for name in open_transfers),
+        ),
+        title=_("Open transfer"),
+    )

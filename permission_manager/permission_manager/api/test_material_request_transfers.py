@@ -244,3 +244,69 @@ class TestMaterialRequestTransfers(FrappeTestCase):
 			mr.cancel()
 			mr.delete(force=True)
 			frappe.db.commit()
+
+	# ── a request may not be cancelled under an open transfer ─────────────────
+	def test_cancel_is_refused_while_a_draft_transfer_is_open(self):
+		# MAT-STE-2026-09022: the request was cancelled a minute after its transfer was sent for
+		# acceptance, and the transfer vanished from the warehouse's dashboard
+		se = self._draft_transfer(100)
+
+		with self.assertRaises(frappe.ValidationError) as caught:
+			self.mr.cancel()
+		self.assertIn(se.name, str(caught.exception))
+		# in the desk the failed request rolls back as a whole; ERPNext's own before_cancel has
+		# already written the status by then, so undo that the same way
+		frappe.db.rollback()
+
+		self.mr.reload()
+		self.assertEqual(self.mr.docstatus, 1)
+
+	def test_cancel_goes_through_once_the_transfer_is_deleted(self):
+		se = self._draft_transfer(100)
+		frappe.delete_doc("Stock Entry", se.name, force=True)
+		frappe.db.commit()
+
+		self.mr.reload()
+		self.mr.cancel()
+
+		self.assertEqual(self.mr.docstatus, 2)
+
+	def test_cancel_with_no_transfer_is_untouched(self):
+		self.mr.cancel()
+
+		self.assertEqual(self.mr.docstatus, 2)
+
+	def test_transfer_on_a_cancelled_request_is_found(self):
+		from permission_manager.permission_manager.api.material_request_transfers import (
+			cancelled_mrs_of_transfers,
+		)
+
+		se = self._draft_transfer(100)
+		self.assertEqual(cancelled_mrs_of_transfers([se.name]), {})  # request still live
+
+		# the state the block now prevents, as 145 transfers on production already are
+		frappe.db.set_value("Material Request", self.mr.name, "docstatus", 2)
+		frappe.db.commit()
+
+		self.assertEqual(cancelled_mrs_of_transfers([se.name]), {se.name: [self.mr.name]})
+		self.assertEqual(cancelled_mrs_of_transfers([]), {})
+
+	def test_my_requests_row_says_the_request_was_cancelled(self):
+		from permission_manager.permission_manager.api.approval_requests import (
+			_flag_transfers_on_cancelled_mr,
+		)
+
+		se = self._draft_transfer(100)
+		frappe.db.set_value("Material Request", self.mr.name, "docstatus", 2)
+		frappe.db.commit()
+
+		rows = [
+			{"doctype": "Stock Entry", "docname": se.name, "can_remind": True},
+			{"doctype": "Purchase Order", "docname": se.name, "can_remind": True},
+		]
+		_flag_transfers_on_cancelled_mr(rows)
+
+		self.assertEqual(rows[0]["mr_cancelled"], self.mr.name)
+		self.assertFalse(rows[0]["can_remind"])  # nobody will ever see it to be reminded
+		self.assertEqual(rows[1]["mr_cancelled"], "")
+		self.assertTrue(rows[1]["can_remind"])

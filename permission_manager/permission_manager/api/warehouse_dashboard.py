@@ -265,24 +265,13 @@ def _ses_with_cancelled_mr(se_names: list) -> set:
     a dead request. Stock Entries with no MR link, or with at least one live
     linked MR, stay visible.
     """
-    if not se_names:
-        return set()
-    rows = frappe.db.sql(
-        """
-        SELECT sed.parent AS se, mr.docstatus AS mr_docstatus
-        FROM   `tabStock Entry Detail` sed
-        JOIN   `tabMaterial Request` mr ON mr.name = sed.material_request
-        WHERE  sed.parent IN %(names)s
-          AND  sed.material_request IS NOT NULL
-          AND  sed.material_request != ''
-        """,
-        {"names": se_names},
-        as_dict=True,
+    # one rule for the dashboard and My Requests (api/approval_requests.py), so the author is told
+    # exactly what the warehouse no longer sees
+    from permission_manager.permission_manager.api.material_request_transfers import (
+        cancelled_mrs_of_transfers,
     )
-    by_se: dict = {}
-    for r in rows:
-        by_se.setdefault(r.se, []).append(r.mr_docstatus)
-    return {se for se, st in by_se.items() if st and all(s == 2 for s in st)}
+
+    return set(cancelled_mrs_of_transfers(se_names))
 
 
 def _get_pending_approvals(user: str, roles: set, warehouses: list, is_manager: bool = False) -> list:

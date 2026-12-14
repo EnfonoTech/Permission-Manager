@@ -1573,7 +1573,7 @@ export class ApprovalInbox {
         const team = this._request_scope === "team";
         const $body = this.wrapper.find(".ps-ai-body");
         const rows = this._filter_rows(this._request_rows || [],
-            ["transaction", "doctype", "docname", "state", "party", "with_text", "submitted_by", "company"]);
+            ["transaction", "doctype", "docname", "state", "party", "with_text", "submitted_by", "company", "mr_cancelled"]);
 
         let html = `<div class="ps-ai-hist-bar"><span class="text-muted">${
             team ? __("Raised by people who report to you, still waiting on an approver")
@@ -1590,7 +1590,12 @@ export class ApprovalInbox {
                 <colgroup><col class="c-wait"><col class="c-doc"><col class="c-party"><col class="c-amt"><col class="c-act"></colgroup>
                 <tbody>${rows.map((row, i) => {
                     const tone = row.waiting_days > 30 ? "is-danger" : row.waiting_days > 7 ? "is-warning" : "is-ok";
-                    const who = row.no_eligible_approver
+                    // a transfer on a cancelled Material Request is hidden from the Warehouse
+                    // Dashboard, so naming its approver would send the author waiting on nobody
+                    const who = row.mr_cancelled
+                        ? `<span class="ps-ai-pill is-danger" title="${__("The warehouse is not asked to accept a transfer whose Material Request was cancelled")}">${
+                            __("MR {0} cancelled — delete this transfer or raise a new MR", [esc(row.mr_cancelled)])}</span>`
+                        : row.no_eligible_approver
                         ? `<span class="ps-ai-pill is-danger" title="${__("No approval is open with anybody who can act on this document")}">${
                             __("Nobody can act — contact your System Manager")}</span>`
                         : `<span class="ps-ai-sub">${row.is_forwarded ? __("forwarded to") + " " : __("with") + " "}${esc(row.with_text)}</span>`;
