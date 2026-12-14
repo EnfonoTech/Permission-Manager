@@ -34,7 +34,11 @@ from permission_manager.permission_manager.api.approvals import (
     transaction_filter_value,
     transaction_label,
 )
-from permission_manager.permission_manager.api.inbox_rules import is_decision_action, offers_withdraw
+from permission_manager.permission_manager.api.inbox_rules import (
+    is_approval_step,
+    is_decision_action,
+    offers_withdraw,
+)
 
 #: How many holders of one role are asked "may you open this?" before the count is reported as
 #: "N+": enough to say who to chase, bounded so a big role cannot slow the page.
@@ -246,8 +250,13 @@ def _workflow_cache():
     return _request_cache("pm_request_wf_cache")
 
 
-def _initial_state(doctype: str, docname: str):
-    """The first state of the workflow this document runs under, and its doc status."""
+def _workflow_start(doctype: str, docname: str):
+    """The first state of the workflow this document runs under, its doc status, and whether an
+    approver decides there: (None, None, False) when it cannot be told.
+
+    Most workflows open at a draft its author sends on ("Send for Approval"), but some open straight
+    at their approval step: a Master Change Request is raised already "Pending", left only by
+    Approve / Reject. Judged the way the Pending tab judges a step (inbox_rules.is_approval_step)."""
     from permission_manager.permission_manager.workflow import get_workflow_name
 
     cache = _workflow_cache()
@@ -263,14 +272,37 @@ def _initial_state(doctype: str, docname: str):
             wf_name = get_workflow_name(doctype, docname)
         except Exception:
             frappe.clear_last_message()
-            return None, None
+            return None, None, False
     if not wf_name:
-        return None, None
+        return None, None, False
     if wf_name not in cache:
         wf = frappe.get_cached_doc("PM Workflow", wf_name)
         first = wf.states[0] if wf.states else None
-        cache[wf_name] = (first.state, cint(first.doc_status)) if first else (None, None)
+        if not first:
+            cache[wf_name] = (None, None, False)
+        else:
+            leaving = [t for t in (wf.transitions or []) if t.state == first.state]
+            meta = {t.action: {"is_return": 1} for t in leaving if cint(t.get("is_return_for_correction"))}
+            cache[wf_name] = (first.state, cint(first.doc_status),
+                              is_approval_step([t.action for t in leaving], True, meta))
     return cache[wf_name]
+
+
+def _initial_state(doctype: str, docname: str):
+    """The first state of the workflow this document runs under, and its doc status."""
+    return _workflow_start(doctype, docname)[:2]
+
+
+def _with_its_author(doctype: str, docname: str, state: str) -> bool:
+    """Is a document waiting at `state` a draft still with whoever raised it, rather than a request
+    waiting on an approver? Only at its workflow's first state, and only when nobody decides there.
+
+    Every document somebody raised that is still in flight is on one of their two lists: My Requests
+    (waiting on an approver) or Sent Back (with them to correct). A draft never sent is on neither."""
+    if not state:
+        return False
+    first, _status, decides = _workflow_start(doctype, docname)
+    return state == first and not decides
 
 
 def _has_active_workflow(doctype: str) -> bool:
@@ -439,9 +471,9 @@ def _waiting_requests(users: set, team: bool, light: int) -> list:
         facts = {k: (v if k in openable else frappe._dict(creation=v.creation, docstatus=v.docstatus))
                  for k, v in facts.items()}
 
-    # still at the start (a draft not yet sent): with its author, not waiting on an approver
-    mine = {k: v for k, v in mine.items()
-            if not (v[0][0].workflow_state and v[0][0].workflow_state == _initial_state(*k)[0])}
+    # still at the start (a draft not yet sent): with its author, not waiting on an approver. A
+    # workflow that opens straight at its approval step waits on an approver from the start.
+    mine = {k: v for k, v in mine.items() if not _with_its_author(*k, v[0][0].workflow_state)}
     if not mine:
         return []
 
@@ -490,7 +522,9 @@ def _waiting_requests(users: set, team: bool, light: int) -> list:
         initial, initial_status = _initial_state(doctype, docname)
         can_withdraw = offers_withdraw(
             doctype, team=team, docstatus=cint(fact.get("docstatus")), has_open_action=bool(open_acts),
-            has_draft_start=initial is not None and initial_status == 0,
+            # waiting at the first state already (a workflow that opens at its approval step), there
+            # is no earlier state to pull it back to: withdraw_request refuses it
+            has_draft_start=initial is not None and initial_status == 0 and state != initial,
         )
         is_return = key in returns
         rows.append({
@@ -554,13 +588,15 @@ def stranded_documents(workflow: str = None, owners=None, limit: int = 500, doct
                                 fields=["state", "doc_status"], order_by="idx asc")
         if not states:
             continue
-        start = {states[0].state} | sent_back.get(wf.document_type, set())
+        # a state an answer leaves is one somebody decides at, the first state too when the workflow
+        # opens at its approval step; a draft first state is left only by sending it, so it is not
+        # one. A sent-back state is with the person who raised the document.
         deciding = {
             t.state
             for t in frappe.get_all("PM Workflow Transition", filters={"parent": wf.name},
                                     fields=["state", "action", "is_return_for_correction"])
             if is_decision_action(t.action) or cint(t.is_return_for_correction)
-        } - start
+        } - sent_back.get(wf.document_type, set())
         by_status: dict = {}
         for row in states:
             if row.state in deciding:
@@ -820,7 +856,7 @@ def flag_stuck_approvals():
     actions = [a for a in _only_pending_docs(actions)
                if _has_active_workflow(a.reference_doctype)
                and a.workflow_state not in sent_back.get(a.reference_doctype, set())
-               and a.workflow_state != _initial_state(a.reference_doctype, a.reference_name)[0]]
+               and not _with_its_author(a.reference_doctype, a.reference_name, a.workflow_state)]
     permitted: dict = {}
     names_list = [a.name for a in actions]
     for start in range(0, len(names_list), 500):

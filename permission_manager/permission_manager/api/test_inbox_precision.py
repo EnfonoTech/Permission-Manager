@@ -568,6 +568,178 @@ class TestStranded(Patching):
         self.assertEqual(result["no_transition"], [(DOCTYPE, "PO-2")])
 
 
+# ─── A workflow that opens at its approval step ──────────────────────────────
+# Found on live (December 2026): a Master Change Request is raised already "Pending", left only by
+# Approve / Reject. My Requests took every action at a workflow's first state for an unsent draft,
+# so the requester's pending requests were on neither My Requests nor Sent Back; the stuck digest
+# and the stranded search skipped them the same way.
+
+MCR = "SF Master Change Request"
+
+
+def workflow_doc(states, transitions):
+    return FakeDoc(
+        states=[frappe._dict(state=s, doc_status=d) for s, d in states],
+        transitions=[frappe._dict(state=s, action=a, is_return_for_correction=r) for s, a, r in transitions],
+    )
+
+
+OPENS_AT_APPROVAL = workflow_doc(
+    (("Pending", "0"), ("Approved", "0"), ("Rejected", "0"), ("Withdrawn", "0")),
+    (("Pending", "Approve", 0), ("Pending", "Reject", 0)),
+)
+OPENS_AT_DRAFT = workflow_doc(
+    (("Draft", "0"), ("Pending", "0"), ("Approved", "1"), ("Rejected", "0")),
+    (("Draft", "Send for Approval", 0), ("Pending", "Approve", 0), ("Pending", "Reject", 0),
+     ("Rejected", "Send for Approval", 0)),
+)
+OPENS_AT_REVIEW = workflow_doc(
+    (("Review", "0"), ("Approved", "0"), ("Returned", "0")),
+    (("Review", "Send Back", 1), ("Review", "Accept", 0), ("Returned", "Send for Review", 0)),
+)
+
+
+def action(name, doctype, docname, state, submitter=ME):
+    return frappe._dict(name=name, reference_doctype=doctype, reference_name=docname, status="Open",
+                        workflow_state=state, assigned_to=None, for_submitter=submitter,
+                        creation=datetime.datetime.now(), priority="Medium", is_adhoc=0, adhoc_for=None)
+
+
+class FirstStateCase(Patching):
+    """Whatever the workflow's shape, a document somebody raised that is still in flight is on My
+    Requests (waiting on an approver) or Sent Back (with them to correct). A draft never sent is on
+    neither."""
+
+    WORKFLOWS = {MCR: ("Master Change Approval", OPENS_AT_APPROVAL), DOCTYPE: ("PO Approval", OPENS_AT_DRAFT),
+                 "Quality Inspection": ("QI Review", OPENS_AT_REVIEW)}
+
+    def setUp(self):
+        super().setUp()
+        # the per-request caches live on frappe.local
+        self.patch(frappe, "local", frappe._dict(flags=frappe._dict(), message_log=[]))
+        self.patch(frappe, "session", frappe._dict(user=ME))
+        self.patch(frappe, "get_cached_doc",
+                   lambda dt, name: {wf: doc for wf, doc in self.WORKFLOWS.values()}[name])
+        self.actions = []
+        self.patch(frappe, "get_all", self.get_all)
+        self.patch(approval_requests, "sent_back_states",
+                   lambda: {MCR: {"Rejected"}, DOCTYPE: {"Rejected"}, "Quality Inspection": {"Returned"}})
+
+    def get_all(self, doctype, filters=None, pluck=None, **kwargs):
+        if doctype == "PM Workflow":
+            return [self.WORKFLOWS[filters["document_type"]][0]] if filters["document_type"] in self.WORKFLOWS else []
+        if doctype == "PM Workflow Action":
+            return list(self.actions)
+        return []
+
+
+class TestFirstStateWithItsAuthor(FirstStateCase):
+    def test_a_workflow_that_opens_at_its_approval_step_waits_on_an_approver(self):
+        self.assertFalse(approval_requests._with_its_author(MCR, "MCR-1", "Pending"))
+
+    def test_a_draft_first_state_is_with_its_author(self):
+        self.assertTrue(approval_requests._with_its_author(DOCTYPE, "PO-1", "Draft"))
+        self.assertFalse(approval_requests._with_its_author(DOCTYPE, "PO-1", "Pending"))
+
+    def test_a_return_leaving_the_first_state_makes_it_an_approval_step(self):
+        self.assertFalse(approval_requests._with_its_author("Quality Inspection", "QI-1", "Review"))
+
+    def test_a_document_with_no_workflow_is_not_called_a_draft(self):
+        self.assertFalse(approval_requests._with_its_author("Item", "I-1", "Draft"))
+
+
+class TestMyRequestsWhateverTheShape(FirstStateCase):
+    def setUp(self):
+        super().setUp()
+        self.actions = [
+            action("A1", MCR, "MCR-1", "Pending"),          # raised straight into its approval step
+            action("A2", DOCTYPE, "PO-1", "Draft"),         # a draft nobody has sent
+            action("A3", DOCTYPE, "PO-2", "Pending"),       # sent, waiting on its approver
+            action("A4", "Quality Inspection", "QI-1", "Review"),
+        ]
+        facts = {(a.reference_doctype, a.reference_name): frappe._dict(
+            owner=ME, creation=datetime.datetime.now(), docstatus=0) for a in self.actions}
+        self.patch(approval_requests, "_hidden_doctypes", lambda: [])
+        self.patch(approval_requests, "_has_active_workflow", lambda dt: True)
+        self.patch(approval_requests, "_only_pending_docs", lambda a: a)
+        self.patch(approval_requests, "_doc_facts", lambda pairs: facts)
+        self.patch(approval_requests, "_documents_user_can_open", lambda pairs: set(pairs))
+        self.patch(approval_requests, "_stranded_requests", lambda *a: [])
+        self.patch(approval_requests, "pictures_for", lambda acts, permitted: {
+            a.name: {"people": [OTHER], "roles": [], "eligible": True} for a in acts})
+        self.patch(approval_requests, "_returns_among", lambda pairs: set())
+        self.patch(approval_requests, "_recent_reminders", lambda pairs: set())
+        self.patch(approval_requests, "_full_names", lambda users: {u: u for u in users if u})
+        self.patch(approval_requests, "describe_picture", lambda picture, names=None: "")
+        self.patch(approval_requests, "_format_amount", lambda a, c: "")
+        self.patch(approval_requests, "_safe_slug", lambda dt: dt)
+        self.patch(approval_requests, "transaction_label", lambda dt, is_return=False: dt)
+        self.patch(approval_requests, "transaction_filter_value", lambda dt, is_return=False: dt)
+
+    def test_a_request_raised_into_its_approval_step_is_listed_and_counted(self):
+        listed = [r["docname"] for r in approval_requests.get_my_requests()]
+        counted = [r["docname"] for r in approval_requests.get_my_requests(light=1)]
+        self.assertEqual(sorted(listed), ["MCR-1", "PO-2", "QI-1"])
+        self.assertEqual(sorted(counted), ["MCR-1", "PO-2", "QI-1"])
+
+    def test_nothing_offers_to_withdraw_it_to_where_it_already_is(self):
+        rows = {r["docname"]: r for r in approval_requests.get_my_requests()}
+        self.assertFalse(rows["MCR-1"]["can_withdraw"])
+        self.assertTrue(rows["PO-2"]["can_withdraw"])
+
+
+class TestStuckDigestWhateverTheShape(FirstStateCase):
+    def test_a_stuck_request_at_its_first_approval_step_is_reported(self):
+        self.actions = [action("A1", MCR, "MCR-1", "Pending"), action("A2", DOCTYPE, "PO-1", "Draft")]
+        base = self.get_all
+
+        def get_all(doctype, filters=None, pluck=None, **kwargs):
+            if doctype in ("Has Role", "User"):
+                return ["sm@x.com"]
+            return base(doctype, filters=filters, pluck=pluck, **kwargs)
+
+        told = []
+        self.patch(frappe, "get_all", get_all)
+        self.patch(frappe, "db", mock.MagicMock(**{"table_exists.return_value": True}))
+        self.patch(approval_requests, "_only_pending_docs", lambda a: a)
+        self.patch(approval_requests, "_has_active_workflow", lambda dt: True)
+        self.patch(approval_requests, "pictures_for", lambda acts, permitted: {
+            a.name: {"people": [], "roles": [], "eligible": False} for a in acts})
+        self.patch(approval_requests, "stranded_documents", lambda *a, **k: [])
+        self.patch(approval_requests, "_safe_slug", lambda dt: dt)
+        self.patch(approval_requests, "get_url", lambda path: path)
+        self.patch(approval_requests, "escape_html", lambda text: text)
+        self.patch(approval_requests, "_notify_users",
+                   lambda users, subject, message, doc, from_user: told.append(message))
+        approval_requests.flag_stuck_approvals()
+        self.assertEqual(len(told), 1)
+        self.assertIn("MCR-1", told[0])
+        self.assertNotIn("PO-1", told[0])
+
+
+class TestStrandedAtAnApprovalFirstState(Patching):
+    def test_the_first_state_is_searched_when_an_approver_decides_there(self):
+        asked = {}
+
+        def get_all(doctype, filters=None, fields=None, pluck=None, **kwargs):
+            if doctype == "PM Workflow":
+                return [frappe._dict(name="MCA", document_type=MCR, workflow_state_field="status")]
+            if doctype == "PM Workflow Document State":
+                return OPENS_AT_APPROVAL.states
+            if doctype == "PM Workflow Transition":
+                return OPENS_AT_APPROVAL.transitions
+            if doctype == "PM Workflow Action":
+                return []
+            asked.update(filters)
+            return [frappe._dict(name="MCR-1", owner=ME, state="Pending", creation=datetime.datetime.now())]
+
+        self.patch(frappe, "get_all", get_all)
+        self.patch(approval_requests, "sent_back_states", lambda: {MCR: {"Rejected"}})
+        found = approval_requests.stranded_documents()
+        self.assertEqual(list(asked["status"][1]), ["Pending"])
+        self.assertEqual([d.name for d in found], ["MCR-1"])
+
+
 class TestActingForSomebodyIsRecorded(Patching):
     def note(self, roles, covered):
         self.patch(frappe, "get_roles", lambda *a: roles)
