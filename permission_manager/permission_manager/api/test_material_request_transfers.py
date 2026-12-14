@@ -251,12 +251,13 @@ class TestMaterialRequestTransfers(FrappeTestCase):
 		# acceptance, and the transfer vanished from the warehouse's dashboard
 		se = self._draft_transfer(100)
 
+		# in the desk the failed request rolls back as a whole; ERPNext's own before_cancel has
+		# already written the status by then, so undo just that, to a savepoint
+		frappe.db.savepoint("mr_cancel_refused")
 		with self.assertRaises(frappe.ValidationError) as caught:
 			self.mr.cancel()
 		self.assertIn(se.name, str(caught.exception))
-		# in the desk the failed request rolls back as a whole; ERPNext's own before_cancel has
-		# already written the status by then, so undo that the same way
-		frappe.db.rollback()
+		frappe.db.rollback(save_point="mr_cancel_refused")
 
 		self.mr.reload()
 		self.assertEqual(self.mr.docstatus, 1)
