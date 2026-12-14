@@ -152,6 +152,11 @@ doc_events = {
         "validate": [
             "permission_manager.permission_manager.api.backdate_control.validate_posting_date",
         ],
+        # an amendment copies the cancelled original's workflow state ("Approved"); a draft in a
+        # submitting state shows no approval actions and keeps ERPNext's Submit button
+        "before_insert": [
+            "permission_manager.permission_manager.workflow.reset_inherited_state",
+        ],
         # a document under an approval workflow may only be submitted from a state that
         # carries doc_status 1; otherwise ERPNext's Submit button walks past the chain
         "before_submit": [

@@ -1339,6 +1339,53 @@ def validate_submit_state(doc, method=None):
     )
 
 
+def reset_inherited_state(doc, method=None):
+    """A new draft starts its approval at the workflow's draft state, not at a copied final one.
+
+    Amending copies every field of the cancelled document - frappe's copy_doc skips the no_copy
+    check when it amends - so an amendment arrived carrying the original's last state: "Approved",
+    a submitting state, on a document still at docstatus 0. The form then found the state
+    incompatible with the draft (get_workflow_info answers nothing), offered no workflow action to
+    anyone and left ERPNext's own Submit button in place. Core Frappe resets this for its own
+    Workflow on the client (form/workflow.js set_default_state); PM Workflow never did. Steel Force
+    met it as Purchase Invoice 30020000014-1 and Journal Entry ACC-JV-2026-04298-1, both drafts
+    at "Approved" and both amendments.
+
+    An amendment is a new document, so it is approved from the start whatever state it copied.
+    Any other new draft keeps a state set on purpose as long as that state belongs to a draft; only
+    one carrying a submitted or cancelled state is reset. A blank state is left to the engine,
+    which stamps the first state on insert (process_workflow_actions).
+    """
+    if cint(doc.get("docstatus")) != 0:
+        return
+    if doc.doctype not in _get_active_workflow_doctypes():
+        return
+
+    # before_insert runs before the row exists, so the workflow is read off the document in hand.
+    workflow = get_workflow(doc.doctype, doc.get("name"), doc=doc, throw=False)
+    if not workflow:
+        return
+    field = workflow.workflow_state_field
+    if not field or not doc.meta.has_field(field):
+        return
+    current = doc.get(field)
+    if not current:
+        return
+
+    # The first state a draft can be in. A workflow that only governs submitted documents (the
+    # Sales Order / Quotation cancellation flows start at "Submitted") has none: nothing to reset to.
+    draft_state = next((s.state for s in workflow.states if cint(s.doc_status) == 0), None)
+    if not draft_state or current == draft_state:
+        return
+
+    if not doc.get("amended_from"):
+        state = next((s for s in workflow.states if s.state == current), None)
+        if not state or cint(state.doc_status) == 0:
+            return
+
+    doc.set(field, draft_state)
+
+
 def _refuse_unapproved(doc, workflow, state_name):
     """Refuse a document that must be approved but carries no submitting state."""
     frappe.throw(
