@@ -51,11 +51,14 @@ class TestWarehouseDashboard(FrappeTestCase):
 			                "send_welcome_email": 0}).insert(ignore_permissions=True)
 
 	def setUp(self):
+		# undo each test to here, not the whole transaction: a full rollback also took the user
+		# and warehouses setUpClass made, and every later test failed on "Could not find User"
+		frappe.db.savepoint("pm_wh_dash")
 		frappe.db.delete("User Permission", {"user": USER})
 
 	def tearDown(self):
 		frappe.set_user("Administrator")
-		frappe.db.rollback()
+		frappe.db.rollback(save_point="pm_wh_dash")
 
 	def test_lists_every_permitted_warehouse_default_first(self):
 		_permit(self.wh_b, is_default=1)
