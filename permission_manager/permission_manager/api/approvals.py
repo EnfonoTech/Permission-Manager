@@ -151,6 +151,43 @@ def _doc_facts(pairs) -> dict:
     return facts
 
 
+# A document with no company field (a customer, a supplier, an item, a request to change one) can still belong to one
+# company or to several, and the page opens on one company. Which ones is the rule of the app that owns the document, so
+# it is asked for. An app answers by naming a function in its hooks.py:
+#
+#     pm_document_companies = ["their_app.their_module.their_resolver"]
+#
+# resolver(doctype, names) -> None | {name: [company, ...]}, where None means "not mine" and a name left out has none.
+COMPANIES_HOOK = "pm_document_companies"
+
+
+def _document_companies(facts: dict) -> dict:
+    """(doctype, name) -> the companies a document is listed under.
+
+    Its own company where it has one, else what the hook answers. An empty list means nobody knows: the page
+    lists such a document under every company, because a decision that is waiting must never drop out of sight.
+    """
+    companies = {key: [fact.company] if fact.get("company") else [] for key, fact in facts.items()}
+    asked: dict = {}
+    for (doctype, docname), known in companies.items():
+        if not known:
+            asked.setdefault(doctype, []).append(docname)
+    if not asked:
+        return companies
+    for method in frappe.get_hooks(COMPANIES_HOOK) or []:
+        for doctype, names in asked.items():
+            try:
+                answer = frappe.get_attr(method)(doctype, names) or {}
+            except Exception:
+                # a broken answer costs the company label, never the page
+                frappe.log_error(title=f"Permission Manager: {method} failed")
+                continue
+            for docname in names:
+                known = companies[(doctype, docname)]
+                known.extend(c for c in answer.get(docname) or [] if c and c not in known)
+    return companies
+
+
 def _full_names(users) -> dict:
     users = {u for u in users if u}
     if not users:
@@ -441,7 +478,7 @@ def _strip_document(row: dict) -> dict:
     """What is left of a row for somebody who may not open the document: which one it is."""
     row.update({
         "bucket": "no_access", "party": "", "amount": 0, "amount_display": "", "company": "",
-        "creator": "", "creator_user": "", "holder": "", "waiting_with": "", "covering_for": "",
+        "companies": [], "creator": "", "creator_user": "", "holder": "", "waiting_with": "", "covering_for": "",
         "has_attachment": False, "available_actions": [], "action_meta": {},
         "bulk_approve": "", "bulk_reject": "",
     })
@@ -888,6 +925,7 @@ def _pm_pending_approvals() -> dict:
     returns = _returns_among((a.reference_doctype, a.reference_name) for a in my_actions)
     # owner, party, amount, company and attachments: one query per doctype, not per row
     facts = _doc_facts((a.reference_doctype, a.reference_name) for a in my_actions)
+    companies = _document_companies(facts)
     names = _full_names(
         {a.for_submitter for a in my_actions}
         | {f.owner for f in facts.values()}
@@ -989,6 +1027,8 @@ def _pm_pending_approvals() -> dict:
             "amount":            flt(fact.get("amount")),
             "amount_display":    _format_amount(fact.get("amount"), fact.get("currency")),
             "company":           fact.get("company") or "",
+            # every company the row is listed under; none = all of them
+            "companies":         companies.get((doctype, docname)) or [],
             "action_meta":       action_meta,
             "bulk_approve":      picks["approve"],
             "bulk_reject":       picks["reject"],

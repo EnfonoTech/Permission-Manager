@@ -118,6 +118,16 @@ function _call(method, args, opts) {
     });
 }
 
+// A master or its change request has no company of its own and may belong to several: the server
+// says which (pm_document_companies). One that belongs to none known is listed under every
+// company, so a decision that is waiting never drops out of sight.
+const companies_of = (item) => (item.companies && item.companies.length) ? item.companies
+    : (item.company ? [item.company] : []);
+const is_in_company = (item, company) => {
+    const own = companies_of(item);
+    return !company || !own.length || own.includes(company);
+};
+
 export class ApprovalInbox {
     constructor(opts) {
         this.wrapper          = opts.wrapper;
@@ -363,7 +373,7 @@ export class ApprovalInbox {
         const count = chips.length;
         // with one company picked, say how many wait in the others and offer them in one click
         const others = tab === "pending" && this._f.company
-            ? (this.items || []).filter((i) => i.company && i.company !== this._f.company).length : 0;
+            ? this.items.length - this._in_company(this.items).length : 0;
         this.wrapper.find(".ps-ai-filter-count").text(count || "").toggle(!!count);
         this.wrapper.find(".ps-ai-chips").html(
             chips.map((c) => `<span class="ps-ai-chip">${esc(c.label)}<button class="ps-ai-chip-x"
@@ -376,8 +386,7 @@ export class ApprovalInbox {
     // The Pending rows of the chosen company, all of them when none is chosen: what the tiles and
     // the Pending badge count, so the numbers on screen agree with the list under them.
     _in_company(items) {
-        const company = this._f.company;
-        return company ? items.filter((i) => i.company === company) : items;
+        return items.filter((i) => is_in_company(i, this._f.company));
     }
 
     // The four tiles: counts from the pending list (and the requests badge); the one whose
@@ -556,7 +565,7 @@ export class ApprovalInbox {
         this._paint_tiles();
         this._paint_chips();
 
-        this._multi_company = new Set(this._all_rows().map((i) => i.company).filter(Boolean)).size > 1;
+        this._multi_company = new Set(this._all_rows().flatMap(companies_of)).size > 1;
 
         if (!items.length) {
             $body.html(`
@@ -706,11 +715,11 @@ export class ApprovalInbox {
             role: __("Any role"), creator: __("Anyone"), state: __("Any stage"),
         };
         const value_of = {
-            category: (i) => i.category, company: (i) => i.company, priority: (i) => i.priority,
+            category: (i) => i.category, company: companies_of, priority: (i) => i.priority,
             role: (i) => i.role_id, creator: (i) => i.creator, state: (i) => i.state,
         };
         Object.keys(labels).forEach((f) => {
-            const values = [...new Set(this.items.map(value_of[f]).filter(Boolean))];
+            const values = [...new Set(this.items.flatMap(value_of[f]).filter(Boolean))];
             if (f === "category") values.sort((a, b) => CATEGORY_LABELS.indexOf(a) - CATEGORY_LABELS.indexOf(b));
             else if (f === "priority") values.sort((a, b) => (PRIORITY_WEIGHT[a] ?? 3) - (PRIORITY_WEIGHT[b] ?? 3));
             else values.sort((a, b) => String(a).localeCompare(String(b)));
@@ -849,7 +858,7 @@ export class ApprovalInbox {
                      item.is_adhoc && !input_only ? __("forwarded to you") : ""]
             .filter(Boolean).map((s) => esc(s)).join(" · ");
         const party_sub = [item.creator ? __("by {0}", [item.creator]) : "",
-                           this._multi_company ? item.company : ""].filter(Boolean).map((s) => esc(s)).join(" · ");
+                           this._multi_company ? companies_of(item).join(", ") : ""].filter(Boolean).map((s) => esc(s)).join(" · ");
 
         const $row = $(`
             <tr class="ps-ai-row${aside ? " is-aside" : ""}" data-name="${esc(item.name)}">
@@ -1468,7 +1477,7 @@ export class ApprovalInbox {
         const q = this._search;
         if (q) {
             const hay = [item.transaction, item.doctype, item.docname, item.creator, item.role_id, item.state,
-                         item.party, item.amount_display, item.company, item.holder]
+                         item.party, item.amount_display, ...companies_of(item), item.holder]
                 .filter(Boolean).join(" ").toLowerCase();
             if (!hay.includes(q)) return false;
         }
@@ -1479,7 +1488,7 @@ export class ApprovalInbox {
         if (this._to_date && ciso > this._to_date) return false;
         const f = this._f;
         if (f.category && item.category !== f.category) return false;
-        if (f.company && item.company !== f.company) return false;
+        if (!is_in_company(item, f.company)) return false;
         if (f.priority && item.priority !== f.priority) return false;
         if (f.role && item.role_id !== f.role) return false;
         if (f.creator && item.creator !== f.creator) return false;

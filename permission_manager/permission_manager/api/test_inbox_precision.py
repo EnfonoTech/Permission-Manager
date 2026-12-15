@@ -318,6 +318,52 @@ class TestFactsRespectFieldLevels(Patching):
         self.assertNotIn("grand_total", asked)
 
 
+class TestDocumentCompanies(Patching):
+    """A master and its change request carry no company, so the page's company filter dropped them
+    and "All companies (+N)" did not count them either."""
+
+    def companies(self, facts, hooks):
+        asked = []
+
+        def resolver(doctype, names):
+            asked.append((doctype, sorted(names)))
+            answer = hooks(doctype, names)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        self.logged = []
+        self.patch(frappe, "get_hooks", lambda hook=None, *a, **k:
+                   ["app.resolver"] if hook == approvals.COMPANIES_HOOK else [])
+        self.patch(frappe, "get_attr", lambda path: resolver)
+        self.patch(frappe, "log_error", lambda *a, **k: self.logged.append(k.get("title")))
+        self.asked = asked
+        return approvals._document_companies(facts)
+
+    def test_a_document_with_a_company_keeps_it_and_is_not_asked_about(self):
+        found = self.companies({(DOCTYPE, "PO-1"): frappe._dict(company="Co")}, lambda d, n: {"PO-1": ["Other"]})
+        self.assertEqual(found, {(DOCTYPE, "PO-1"): ["Co"]})
+        self.assertEqual(self.asked, [])
+
+    def test_a_master_gets_every_company_the_hook_names_once(self):
+        facts = {("Supplier", "S-1"): frappe._dict(company=""), ("Supplier", "S-2"): frappe._dict(company="")}
+        found = self.companies(facts, lambda d, n: {"S-1": ["Co", "Other", "Co", None]})
+        self.assertEqual(found, {("Supplier", "S-1"): ["Co", "Other"], ("Supplier", "S-2"): []})
+        self.assertEqual(self.asked, [("Supplier", ["S-1", "S-2"])])
+
+    def test_no_opinion_leaves_the_document_to_every_company(self):
+        found = self.companies({("Item", "I-1"): frappe._dict(company="")}, lambda d, n: None)
+        self.assertEqual(found, {("Item", "I-1"): []})
+
+    def test_a_broken_answer_is_logged_and_does_not_take_the_page_down(self):
+        found = self.companies({("Item", "I-1"): frappe._dict(company="")}, lambda d, n: ValueError("boom"))
+        self.assertEqual(found, {("Item", "I-1"): []})
+        self.assertEqual(len(self.logged), 1)
+
+    def test_a_row_i_may_not_open_does_not_say_its_companies(self):
+        self.assertEqual(approvals._strip_document({"companies": ["Co"], "company": "Co"})["companies"], [])
+
+
 class TestChainNamesOnlyThoseWhoCanOpen(Patching):
     def test_holders_without_access_are_not_named(self):
         def get_all(doctype, filters=None, fields=None, **kwargs):
