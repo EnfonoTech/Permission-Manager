@@ -34,6 +34,7 @@ from permission_manager.permission_manager.api.approvals import (
     transaction_filter_value,
     transaction_label,
 )
+from permission_manager.permission_manager.api.cancelled_links import cancelled_links_of
 from permission_manager.permission_manager.api.inbox_rules import (
     is_approval_step,
     is_decision_action,
@@ -352,6 +353,7 @@ def get_my_requests(scope: str = "mine", light: int = 0) -> list:
     rows += [r for r in _stranded_requests(users, team, light) if (r["doctype"], r["docname"]) not in listed]
     if not cint(light):
         _flag_transfers_on_cancelled_mr(rows)
+        _flag_cancelled_links(rows)
         rows.sort(key=lambda r: (-r["waiting_days"], r["docname"]))
     return rows
 
@@ -369,6 +371,16 @@ def _flag_transfers_on_cancelled_mr(rows: list) -> None:
         mrs = dead.get(row["docname"]) if row["doctype"] == "Stock Entry" else None
         row["mr_cancelled"] = ", ".join(mrs) if mrs else ""
         if mrs:
+            row["can_remind"] = False
+
+
+def _flag_cancelled_links(rows: list) -> None:
+    """Name what was cancelled on the author's row: no approver can get this through, so there is
+    nobody to remind."""
+    broken = cancelled_links_of((r["doctype"], r["docname"]) for r in rows)
+    for row in rows:
+        row["cancelled_links"] = broken.get((row["doctype"], row["docname"])) or []
+        if row["cancelled_links"]:
             row["can_remind"] = False
 
 

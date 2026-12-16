@@ -73,6 +73,18 @@ function _party_line(row) {
     return text ? `<div class="ps-ai-sub">${esc(text)}</div>` : "";
 }
 
+// The engine refuses to save a document that links to a cancelled one, so say which before the click.
+function _cancelled_text(links) {
+    return (links || []).map((l) => __("{0} {1} is cancelled", [__(l.doctype), l.name])).join(", ");
+}
+
+function _cancelled_pill(links, advice) {
+    const text = _cancelled_text(links);
+    return text ? `<div><span class="ps-ai-pill is-danger is-dead-link" title="${esc(advice
+        || __("It cannot be approved or rejected while it links to this. Correct the document or delete it."))}">${
+        esc(text)}</span></div>` : "";
+}
+
 function _days_class(days) {
     return days > 30 ? "ps-ai-days-critical" : days > 7 ? "ps-ai-days-warn" : "ps-ai-days-ok";
 }
@@ -815,11 +827,13 @@ export class ApprovalInbox {
 
         const button = (a) => {
             const m = meta_all[a] || {};
-            const locked = !!m.attachment_missing;
+            const locked = !!(m.attachment_missing || m.cancelled_link);
+            const why = m.cancelled_link ? _cancelled_text(item.cancelled_links)
+                : __("Attach a supporting file to the document first");
             const kind = _action_btn_class(a);
             const cls = kind === "btn-success" ? "ps-ai-soft-ok" : kind === "btn-danger" ? "ps-ai-soft-no" : "ps-ai-soft";
             return `<button class="btn btn-xs ${cls} ps-ai-act-btn" data-action="${esc(a)}" ${locked ? "disabled" : ""}
-                title="${esc(locked ? __("Attach a supporting file to the document first") : __(a))}">${
+                title="${esc(locked ? why : __(a))}">${
                 locked ? "🔒 " : ""}${esc(__(a))}</button>`;
         };
 
@@ -879,6 +893,7 @@ export class ApprovalInbox {
                         ${pri}
                     </div>
                     <div class="ps-ai-sub ps-ai-ellipsis" title="${esc(item.doctype)}">${sub}</div>
+                    ${_cancelled_pill(item.cancelled_links)}
                 </td>
                 <td class="c-party" data-label="${__("Party")}">
                     <div class="ps-ai-ellipsis" title="${esc(item.party || "")}">${esc(item.party || "—")}</div>
@@ -903,7 +918,8 @@ export class ApprovalInbox {
         $main.find(".ps-ai-more-btn").on("click", (e) => {
             e.stopPropagation();
             const entries = more.map((a) => {
-                const locked = !!(meta_all[a] || {}).attachment_missing;
+                const m = meta_all[a] || {};
+                const locked = !!(m.attachment_missing || m.cancelled_link);
                 return { label: (locked ? "🔒 " : "") + __(a), disabled: locked, run: () => this._do_action(item, a) };
             });
             if (can_forward) entries.push({ label: __("Forward…"), run: () => this._do_forward([item]) });
@@ -1384,6 +1400,7 @@ export class ApprovalInbox {
             else {
                 const metas = Object.values(item.action_meta || {});
                 const why = metas.some((m) => m.self_blocked) ? __("your own document")
+                    : metas.some((m) => m.cancelled_link) ? __("links a cancelled document")
                     : metas.some((m) => m.attachment_missing) ? __("needs an attachment")
                     : is_reject ? __("no Reject action") : __("no Approve action");
                 skipped.push({ item, why });
@@ -1604,6 +1621,8 @@ export class ApprovalInbox {
                     const who = row.mr_cancelled
                         ? `<span class="ps-ai-pill is-danger" title="${__("The warehouse is not asked to accept a transfer whose Material Request was cancelled")}">${
                             __("MR {0} cancelled — delete this transfer or raise a new MR", [esc(row.mr_cancelled)])}</span>`
+                        : (row.cancelled_links || []).length
+                        ? _cancelled_pill(row.cancelled_links, __("No approver can get this through. Correct the document or delete it."))
                         : row.no_eligible_approver
                         ? `<span class="ps-ai-pill is-danger" title="${__("No approval is open with anybody who can act on this document")}">${
                             __("Nobody can act — contact your System Manager")}</span>`
@@ -1831,7 +1850,8 @@ export class ApprovalInbox {
                         <td data-label="${__("Sent Back On")}">${esc(row.sent_back_on ? frappe.datetime.str_to_user(row.sent_back_on) : "")}</td>
                         <td data-label="${__("Days")}"><span class="ps-ai-days-badge ${_days_class(row.days)}">${row.days}</span></td>
                         <td data-label="${__("Transaction")}" title="${esc(row.doctype)}">${esc(row.transaction || row.doctype)}</td>
-                        <td data-label="${__("#")}"><a href="${esc(row.doc_url)}" target="_blank">${esc(row.docname)}</a>${_party_line(row)}</td>
+                        <td data-label="${__("#")}"><a href="${esc(row.doc_url)}" target="_blank">${esc(row.docname)}</a>${_party_line(row)}${
+                            _cancelled_pill(row.cancelled_links, __("It cannot be sent again while it links to this."))}</td>
                         <td data-label="${__("State")}"><span class="ps-ai-state-badge">${esc(row.state)}</span></td>
                         <td data-label="${__("Sent Back By")}">${esc(row.sent_back_by)}${row.role ? ` <span class="text-muted">(${esc(row.role)})</span>` : ""}</td>
                         <td data-label="${__("Raised By")}">${esc(row.submitted_by)}</td>

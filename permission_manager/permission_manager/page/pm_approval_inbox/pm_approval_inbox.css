@@ -253,6 +253,8 @@ tr.is-open .ps-ai-chev { transform: rotate(90deg); }
 .ps-ai-pill.is-warning { background: var(--ai-amber-bg); color: var(--ai-amber); }
 .ps-ai-pill.is-danger { background: var(--ai-red-bg); color: var(--ai-red); }
 .ps-ai-pill.is-muted { background: var(--ai-soft); color: var(--ai-muted); font-weight: 500; }
+/* names a whole document, so it wraps inside its column instead of running over the next one */
+.ps-ai-pill.is-dead-link { white-space: normal; border-radius: 8px; margin-top: 4px; }
 .ps-ai-modern .ps-ai-soft-ok, .ps-ai-modern .ps-ai-soft-no, .ps-ai-modern .ps-ai-soft {
     border: 1px solid transparent; border-radius: 999px; padding: 3px 12px; font-size: 12px; font-weight: 600;
     box-shadow: none; transition: background .12s ease, border-color .12s ease;

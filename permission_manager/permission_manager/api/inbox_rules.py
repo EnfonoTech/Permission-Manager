@@ -128,13 +128,13 @@ def pick_bulk_actions(actions, meta) -> dict:
 
     Chosen by meaning, never by position. An action the engine will refuse for this user (their
     own document) is never chosen, and neither is one that needs a file the document does not
-    carry -- a bulk run cannot attach anything.
+    carry -- a bulk run cannot attach anything -- nor any on a document linking to a cancelled one.
     """
     meta = meta or {}
 
     def usable(name):
         m = meta.get(name) or {}
-        return not m.get("self_blocked") and not m.get("attachment_missing")
+        return not (m.get("self_blocked") or m.get("attachment_missing") or m.get("cancelled_link"))
 
     approve = next((a for a in actions or [] if is_approve_action(a) and usable(a)), "")
     reject = next((a for a in actions or [] if is_reject_action(a) and usable(a)), "")

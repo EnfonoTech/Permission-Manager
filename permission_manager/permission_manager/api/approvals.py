@@ -16,6 +16,7 @@ import frappe
 from frappe import _
 from frappe.utils import add_days, cint, cstr, date_diff, flt, getdate, now_datetime, nowdate
 
+from permission_manager.permission_manager.api.cancelled_links import cancelled_links_of
 from permission_manager.permission_manager.api.inbox_rules import (
     categorize,
     is_approval_step,
@@ -479,7 +480,7 @@ def _strip_document(row: dict) -> dict:
     row.update({
         "bucket": "no_access", "party": "", "amount": 0, "amount_display": "", "company": "",
         "companies": [], "creator": "", "creator_user": "", "holder": "", "waiting_with": "", "covering_for": "",
-        "has_attachment": False, "available_actions": [], "action_meta": {},
+        "has_attachment": False, "available_actions": [], "action_meta": {}, "cancelled_links": [],
         "bulk_approve": "", "bulk_reject": "",
     })
     return row
@@ -926,6 +927,8 @@ def _pm_pending_approvals() -> dict:
     # owner, party, amount, company and attachments: one query per doctype, not per row
     facts = _doc_facts((a.reference_doctype, a.reference_name) for a in my_actions)
     companies = _document_companies(facts)
+    # a draft linking to something cancelled cannot be saved, so it can be neither approved nor rejected
+    broken = cancelled_links_of((a.reference_doctype, a.reference_name) for a in my_actions)
     names = _full_names(
         {a.for_submitter for a in my_actions}
         | {f.owner for f in facts.values()}
@@ -942,6 +945,7 @@ def _pm_pending_approvals() -> dict:
         docname = act.reference_name
         state   = act.workflow_state or ""
         fact    = facts.get((doctype, docname)) or frappe._dict()
+        dead_links = broken.get((doctype, docname)) or []
 
         # Priority stamped on the action record at creation time
         priority = act.priority if act.priority in _VALID_PRIORITIES else "Medium"
@@ -992,6 +996,7 @@ def _pm_pending_approvals() -> dict:
                 "is_return":           bool(cint(t.is_return_for_correction)),
                 "is_negative":         is_negative_action(t.action),
                 "self_blocked":        self_approval_blocked(t, user, fact.get("owner")),
+                "cancelled_link":      bool(dead_links),
                 "next_state":          t.next_state or "",
             }
 
@@ -1030,6 +1035,7 @@ def _pm_pending_approvals() -> dict:
             # every company the row is listed under; none = all of them
             "companies":         companies.get((doctype, docname)) or [],
             "action_meta":       action_meta,
+            "cancelled_links":   dead_links,
             "bulk_approve":      picks["approve"],
             "bulk_reject":       picks["reject"],
             "covering_for":      _name(covering_for.get(act.name)) if act.name in covering_for else "",
@@ -2329,6 +2335,7 @@ def get_sent_back_documents(all_users: int = 0, from_date: str = None, to_date: 
         openable = _documents_user_can_open((doctype, doc.name) for doc, _s in mine)
         mine = [(doc, submitter) for doc, submitter in mine if (doctype, doc.name) in openable]
         facts = _doc_facts((doctype, doc.name) for doc, _s in mine) if mine else {}
+        broken = cancelled_links_of((doctype, doc.name) for doc, _s in mine)
 
         for doc, submitter in mine:
             fact = facts.get((doctype, doc.name)) or frappe._dict()
@@ -2345,6 +2352,7 @@ def get_sent_back_documents(all_users: int = 0, from_date: str = None, to_date: 
                 "submitted_by": frappe.db.get_value("User", submitter, "full_name") or submitter,
                 "days": max(date_diff(nowdate(), reason.get("sent_back_on") or doc.modified), 0),
                 "doc_url": "/app/%s/%s" % (_safe_slug(doctype), doc.name),
+                "cancelled_links": broken.get((doctype, doc.name)) or [],
                 **reason,
             })
 
