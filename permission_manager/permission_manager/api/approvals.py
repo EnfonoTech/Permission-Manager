@@ -16,6 +16,7 @@ import frappe
 from frappe import _
 from frappe.utils import add_days, cint, cstr, date_diff, flt, getdate, now_datetime, nowdate
 
+from permission_manager.permission_manager.api.bulk_read import batches, get_all_in
 from permission_manager.permission_manager.api.cancelled_links import cancelled_links_of
 from permission_manager.permission_manager.api.inbox_rules import (
     categorize,
@@ -178,7 +179,10 @@ def _document_companies(facts: dict) -> dict:
     for method in frappe.get_hooks(COMPANIES_HOOK) or []:
         for doctype, names in asked.items():
             try:
-                answer = frappe.get_attr(method)(doctype, names) or {}
+                # a batch at a time, so the app that answers never has to build a long list either
+                answer = {}
+                for batch in batches(names):
+                    answer.update(frappe.get_attr(method)(doctype, batch) or {})
             except Exception:
                 # a broken answer costs the company label, never the page
                 frappe.log_error(title=f"Permission Manager: {method} failed")
@@ -195,8 +199,7 @@ def _full_names(users) -> dict:
         return {}
     return {
         u.name: (u.full_name or u.name.split("@")[0])
-        for u in frappe.get_all("User", filters={"name": ["in", list(users)]},
-                                fields=["name", "full_name"])
+        for u in get_all_in("User", users, fields=["name", "full_name"])
     }
 
 
@@ -282,11 +285,7 @@ def _returns_among(pairs) -> set:
     found = set()
     for doctype, docnames in wanted.items():
         try:
-            for row in frappe.get_all(
-                doctype,
-                filters={"name": ["in", list(docnames)], "is_return": 1},
-                fields=["name"],
-            ):
+            for row in get_all_in(doctype, docnames, filters={"is_return": 1}, fields=["name"]):
                 found.add((doctype, row.name))
         except Exception:
             # a doctype whose app has since been removed, or one that never had the field:
@@ -357,9 +356,7 @@ def _only_pending_docs(actions: list) -> list:
     unverified: set = set()
     for dt, names in by_dt.items():
         try:
-            rows = frappe.get_all(dt, filters={"name": ["in", list(names)]},
-                                  fields=["name", "docstatus", "creation"])
-            for r in rows:
+            for r in get_all_in(dt, names, fields=["name", "docstatus", "creation"]):
                 docs[(dt, r.name)] = r
         except Exception:
             frappe.clear_last_message()
@@ -673,10 +670,13 @@ def _pm_pending_approvals() -> dict:
     if not actions:
         return _nothing_pending()
 
-    # ── Step 2: load permitted_roles for all actions in one query ──────────────
-    perm_rows = frappe.get_all(
+    # ── Step 2: load permitted_roles for all actions ───────────────────────────
+    # Every open action on the site, so a batch at a time: past about 5,000 names one query is
+    # refused, and the page then loads for nobody (see bulk_read).
+    perm_rows = get_all_in(
         "PM Workflow Action Permitted Role",
-        filters={"parent": ["in", [a.name for a in actions]]},
+        [a.name for a in actions],
+        in_field="parent",
         fields=["parent", "approver_type", "approver"],
     )
     perms_map: dict = {}
@@ -687,24 +687,28 @@ def _pm_pending_approvals() -> dict:
     # child table is an authorisation surface, not a label, and populating it would hand every
     # holder of the role read access plus the ability to close the ad-hoc action. The role slot
     # an ad-hoc approver stands in belongs to the action it was forwarded from, so borrow the
-    # label from there. One query, no N+1.
+    # label from there. Read in bulk, no N+1.
     adhoc_parents = [a.adhoc_for for a in actions if a.get("is_adhoc") and a.get("adhoc_for")]
     parent_role_map: dict = {}
     if adhoc_parents:
-        for p in frappe.get_all(
+        for p in get_all_in(
             "PM Workflow Action Permitted Role",
-            filters={"parent": ["in", adhoc_parents], "approver_type": "Role"},
+            adhoc_parents,
+            in_field="parent",
+            filters={"approver_type": "Role"},
             fields=["parent", "approver"],
         ):
             parent_role_map.setdefault(p.parent, p.approver)
 
-    # Who is holding each Forwarded action — its open ad-hoc child. One query.
+    # Who is holding each Forwarded action — its open ad-hoc child. Read in bulk.
     forwarded_names = [a.name for a in actions if a.status == "Forwarded"]
     holder_of_forwarded: dict = {}
     if forwarded_names:
-        for child in frappe.get_all(
+        for child in get_all_in(
             "PM Workflow Action",
-            filters={"adhoc_for": ["in", forwarded_names], "status": "Open"},
+            forwarded_names,
+            in_field="adhoc_for",
+            filters={"status": "Open"},
             fields=["adhoc_for", "assigned_to"],
         ):
             if child.assigned_to:
@@ -843,7 +847,7 @@ def _pm_pending_approvals() -> dict:
             if a.name in by_cover:
                 by_dt.setdefault(a.reference_doctype, set()).add(a.reference_name)
         for dt, names_ in by_dt.items():
-            for r in frappe.get_all(dt, filters={"name": ["in", list(names_)]}, fields=["name", "owner"]):
+            for r in get_all_in(dt, names_, fields=["name", "owner"]):
                 covered_owner[(dt, r.name)] = r.owner
         for a in my_actions:
             if a.name not in by_cover:
@@ -1787,9 +1791,10 @@ def send_approval_reminders():
         return
 
     # Load permitted roles in bulk
-    perm_rows = frappe.get_all(
+    perm_rows = get_all_in(
         "PM Workflow Action Permitted Role",
-        filters={"parent": ["in", [a.name for a in open_actions]]},
+        [a.name for a in open_actions],
+        in_field="parent",
         fields=["parent", "approver_type", "approver"],
     )
     perm_map: dict = {}

@@ -11,6 +11,8 @@ import frappe
 from frappe import _
 from frappe.utils import cint, flt, today
 
+from permission_manager.permission_manager.api.bulk_read import get_all_in
+
 
 @frappe.whitelist()
 def get_warehouse_dashboard_data() -> dict:
@@ -299,13 +301,13 @@ def _get_pending_approvals(user: str, roles: set, warehouses: list, is_manager: 
     if not actions:
         return []
 
-    # Fetch current SE state + header warehouse in one round-trip
+    # Fetch current SE state + header warehouse in bulk
     se_names = list({a.reference_name for a in actions})
     cancelled_mr_ses = _ses_with_cancelled_mr(se_names)
     se_info: dict = {}
-    for se in frappe.db.get_all(
+    for se in get_all_in(
         "Stock Entry",
-        filters={"name": ["in", se_names]},
+        se_names,
         fields=["name", "workflow_state", "docstatus", "from_warehouse", "to_warehouse"],
     ):
         se_info[se.name] = se
@@ -374,9 +376,10 @@ def _get_pending_approvals(user: str, roles: set, warehouses: list, is_manager: 
     if not actions:
         return []
 
-    perm_rows = frappe.get_all(
+    perm_rows = get_all_in(
         "PM Workflow Action Permitted Role",
-        filters={"parent": ["in", [a.name for a in actions]]},
+        [a.name for a in actions],
+        in_field="parent",
         fields=["parent", "approver_type", "approver"],
     )
     perms_map: dict = {}
@@ -441,9 +444,11 @@ def _get_pending_approvals(user: str, roles: set, warehouses: list, is_manager: 
     # actions, so doing it first only saves get_transitions calls.
     if result:
         se_names = [r["reference_name"] for r in result]
-        mr_rows = frappe.get_all(
+        mr_rows = get_all_in(
             "Stock Entry Detail",
-            filters={"parent": ["in", se_names], "material_request": ["is", "set"]},
+            se_names,
+            in_field="parent",
+            filters={"material_request": ["is", "set"]},
             fields=["parent", "material_request"],
         )
         se_to_mr: dict = {}

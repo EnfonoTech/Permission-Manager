@@ -34,6 +34,7 @@ from permission_manager.permission_manager.api.approvals import (
     transaction_filter_value,
     transaction_label,
 )
+from permission_manager.permission_manager.api.bulk_read import get_all_in
 from permission_manager.permission_manager.api.cancelled_links import cancelled_links_of
 from permission_manager.permission_manager.api.inbox_rules import (
     is_approval_step,
@@ -324,10 +325,11 @@ def _recent_reminders(pairs) -> set:
         by_doctype.setdefault(dt, set()).add(dn)
     found = set()
     for dt, names in by_doctype.items():
-        for c in frappe.get_all(
+        for c in get_all_in(
             "Comment",
-            filters={"reference_doctype": dt, "reference_name": ["in", list(names)],
-                     "comment_type": "Info", "creation": [">=", since],
+            names,
+            in_field="reference_name",
+            filters={"reference_doctype": dt, "comment_type": "Info", "creation": [">=", since],
                      "content": ["like", REMINDER_MARK + "%"]},
             fields=["reference_name"],
         ):
